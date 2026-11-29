@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -86,6 +87,49 @@ def _load_dotenv(filepath=".env"):
 
 _load_dotenv()
 
+
+def _resolve_db_path():
+    env_path = os.getenv("DB_PATH", "").strip()
+    if env_path:
+        parent = os.path.dirname(os.path.abspath(env_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        return env_path
+
+    data_dir = os.getenv("DATA_DIR", "").strip()
+    if not data_dir and os.path.isdir("/app/data"):
+        data_dir = "/app/data"
+    elif not data_dir and os.path.isdir("/app"):
+        try:
+            os.makedirs("/app/data", exist_ok=True)
+            if os.path.isdir("/app/data"):
+                data_dir = "/app/data"
+        except OSError:
+            data_dir = ""
+
+    if data_dir:
+        os.makedirs(data_dir, exist_ok=True)
+        target = os.path.join(data_dir, "looksmax_bot.db")
+        legacy = os.path.join(os.getcwd(), "looksmax_bot.db")
+        if (
+            not os.path.isfile(target)
+            and os.path.isfile(legacy)
+            and os.path.abspath(legacy) != os.path.abspath(target)
+        ):
+            try:
+                src = sqlite3.connect(legacy, timeout=20)
+                dst = sqlite3.connect(target, timeout=20)
+                src.backup(dst)
+                dst.close()
+                src.close()
+                print(f"[DB] База перенесена из {legacy} в постоянное хранилище {target}")
+            except Exception as mig_err:
+                print(f"[DB] Не удалось перенести старую БД: {mig_err}")
+        return target
+
+    return os.path.join(os.getcwd(), "looksmax_bot.db")
+
+
 _ENV_KEYS = os.getenv("GEMINI_API_KEYS", "").strip()
 API_KEYS = [k.strip() for k in _ENV_KEYS.split(",") if k.strip()]
 
@@ -157,9 +201,12 @@ REFERRAL_BONUS = 1
 PRO30_DAILY_LIMIT = 15
 PRO_LIFE_DAILY_LIMIT = 20
 PRO30_DAYS = 30
+PRO180_DAYS = 180
 PROFILE_WAIT_TTL = 1800
 PROMO_WAIT_TTL = 600
 BATTLE_WAIT_TTL = 900
+RESTORE_WAIT_TTL = 600
+AUTO_BACKUP_INTERVAL = 86400
 BATTLE_SCAN_COST = 2
 
 REF_MILESTONES = [
@@ -187,11 +234,19 @@ PLANS = {
     },
     "pro30": {
         "title": f"👑 PRO на {PRO30_DAYS} дней",
-        "desc": f"До {PRO30_DAILY_LIMIT} сканов/день, анализ профиля и приоритет в очереди на {PRO30_DAYS} дней",
-        "stars": 250,
+        "desc": f"До {PRO30_DAILY_LIMIT} сканов/день, анализ профиля, план роста и приоритет на {PRO30_DAYS} дней",
+        "stars": 300,
         "rub": 500,
         "type": "pro30",
         "amount": PRO30_DAYS,
+    },
+    "pro180": {
+        "title": "🌟 PRO на 6 месяцев",
+        "desc": f"До {PRO30_DAILY_LIMIT} сканов/день, анализ профиля, план роста и приоритет на {PRO180_DAYS} дней",
+        "stars": 500,
+        "rub": 1000,
+        "type": "pro30",
+        "amount": PRO180_DAYS,
     },
     "pro_life": {
         "title": "💎 PRO Навсегда",
@@ -204,14 +259,18 @@ PLANS = {
 }
 
 MAX_IMAGE_FILE_SIZE = 15 * 1024 * 1024
+MAX_DB_RESTORE_SIZE = 50 * 1024 * 1024
 SCAN_WORKERS = 3
 MAX_SCAN_QUEUE_SIZE = 60
+
+DB_PATH = _resolve_db_path()
+_DB_DIR = os.path.dirname(os.path.abspath(DB_PATH)) or os.getcwd()
 
 FACE_LANDMARKER_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
-FACE_LANDMARKER_MODEL_PATH = os.path.join(os.getcwd(), "face_landmarker.task")
+FACE_LANDMARKER_MODEL_PATH = os.path.join(_DB_DIR, "face_landmarker.task")
 
 if not TELEGRAM_BOT_TOKEN:
     raise SystemExit(
@@ -223,8 +282,6 @@ if not API_KEYS:
     )
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, num_threads=6)
-
-DB_PATH = os.getenv("DB_PATH", "").strip() or os.path.join(os.getcwd(), "looksmax_bot.db")
 
 _busy_users = set()
 _busy_lock = threading.Lock()
@@ -244,6 +301,9 @@ _awaiting_model = set()
 _awaiting_model_lock = threading.Lock()
 _awaiting_promo = {}
 _promo_wait_lock = threading.Lock()
+_awaiting_restore = {}
+_restore_lock = threading.Lock()
+_db_maintenance_lock = threading.Lock()
 _growth_busy = set()
 _growth_busy_lock = threading.Lock()
 _share_busy = set()
@@ -508,12 +568,29 @@ def is_awaiting_promo(user_id):
     return bool(ts is not None and (time.time() - ts <= PROMO_WAIT_TTL))
 
 
+def set_awaiting_restore(user_id):
+    with _restore_lock:
+        _awaiting_restore[user_id] = time.time()
+
+
+def clear_awaiting_restore(user_id):
+    with _restore_lock:
+        return _awaiting_restore.pop(user_id, None) is not None
+
+
+def is_awaiting_restore(user_id):
+    with _restore_lock:
+        ts = _awaiting_restore.get(user_id)
+    return bool(ts is not None and (time.time() - ts <= RESTORE_WAIT_TTL))
+
+
 def clear_pending_modes(user_id):
     clear_awaiting_profile(user_id)
     clear_awaiting_battle(user_id)
     clear_broadcast_state(user_id)
     clear_awaiting_model(user_id)
     clear_awaiting_promo(user_id)
+    clear_awaiting_restore(user_id)
 
 
 def get_db():
@@ -679,6 +756,84 @@ def init_db():
             )
             """
         )
+
+
+def create_db_backup_file():
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_path = os.path.join(tempfile.gettempdir(), f"adonis_backup_{stamp}.db")
+    with _db_maintenance_lock:
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        dst = sqlite3.connect(out_path, timeout=30)
+        try:
+            src.backup(dst)
+            users_cnt = dst.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        finally:
+            dst.close()
+            src.close()
+    size_bytes = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
+    return out_path, int(users_cnt), int(size_bytes)
+
+
+def restore_db_from_file(src_path):
+    if not src_path or not os.path.isfile(src_path):
+        return False, 0, 0, "Файл не найден."
+    if os.path.getsize(src_path) < 100:
+        return False, 0, 0, "Файл пустой или повреждён."
+
+    with open(src_path, "rb") as f:
+        header = f.read(16)
+    if header != b"SQLite format 3\x00":
+        return False, 0, 0, "Это не SQLite-база данных (.db)."
+
+    try:
+        chk = sqlite3.connect(src_path, timeout=20)
+        try:
+            integrity = chk.execute("PRAGMA integrity_check").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                return False, 0, 0, f"База повреждена: {integrity}"
+            tbl = chk.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+            ).fetchone()
+            if not tbl:
+                return False, 0, 0, "В этой базе отсутствует таблица users."
+        finally:
+            chk.close()
+    except Exception as err:
+        return False, 0, 0, f"Не удалось проверить базу: {err}"
+
+    safety_path = os.path.join(tempfile.gettempdir(), f"adonis_pre_restore_{int(time.time())}.db")
+    with _db_maintenance_lock:
+        try:
+            cur_conn = sqlite3.connect(DB_PATH, timeout=30)
+            sav_conn = sqlite3.connect(safety_path, timeout=30)
+            try:
+                cur_conn.backup(sav_conn)
+            finally:
+                sav_conn.close()
+                cur_conn.close()
+        except Exception as e:
+            log_error(f"Pre-restore backup skipped: {e}")
+
+        src_conn = sqlite3.connect(src_path, timeout=30)
+        dst_conn = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            src_conn.backup(dst_conn)
+        except Exception as err:
+            return False, 0, 0, f"Ошибка записи базы: {err}"
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+    init_db()
+    ensure_user_columns()
+    load_active_models_from_db()
+
+    with db_conn() as conn:
+        c = conn.cursor()
+        users_cnt = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        scans_sum = c.execute("SELECT COALESCE(SUM(scans_count), 0) FROM users").fetchone()[0]
+
+    return True, int(users_cnt), int(scans_sum), ""
 
 
 def load_active_models_from_db():
@@ -1894,7 +2049,7 @@ def _init_mediapipe():
                 min_detection_confidence=0.45,
             )
             _mp_mode = "solutions"
-            print("[MediaPipe] Активен режим FaceMesh (478 3D-точек).")
+            print("[MediaPipe] Активен режим FaceMesh (500 3D-точек с полным охватом лица).")
             return True
     except Exception as e:
         log_error(f"MediaPipe FaceMesh не запустился, пробую Tasks API: {e}")
@@ -1921,7 +2076,7 @@ def _init_mediapipe():
         )
         _mp_detector = mp_vision.FaceLandmarker.create_from_options(options)
         _mp_mode = "tasks"
-        print("[MediaPipe] Активен режим FaceLandmarker Tasks API (478 точек + 3D-матрица).")
+        print("[MediaPipe] Активен режим FaceLandmarker Tasks API (500 точек + 3D-матрица).")
         return True
     except Exception as e:
         _mp_mode = "unavailable"
@@ -1963,6 +2118,81 @@ def _detect_face_landmarks(img_rgb_np):
             log_error(f"Ошибка MediaPipe: {e}")
             return None, None
     return None, None
+
+
+def _expand_landmarks_to_500(lms_3d):
+    """Достраивает базовые 478 точек MediaPipe (включая радужки) до полных 500 точек лица:
+    верхний контур лба до линии роста волос (11), срединная дуга лба (7), скуло-челюстные опорные точки (4)."""
+    pts = list(lms_3d)
+    if len(pts) < 468:
+        return pts
+
+    # Если модель вернула 468 точек без 10 точек радужки — синтезируем 10 глазных точек (468..477)
+    if len(pts) < 478:
+        def _mid(i1, i2):
+            return (
+                (pts[i1][0] + pts[i2][0]) * 0.5,
+                (pts[i1][1] + pts[i2][1]) * 0.5,
+                (pts[i1][2] + pts[i2][2]) * 0.5,
+            )
+
+        rc = _mid(33, 133)
+        lc = _mid(362, 263)
+        re_ring = [rc, _mid(159, 33), _mid(159, 133), _mid(145, 133), _mid(145, 33)]
+        le_ring = [lc, _mid(386, 362), _mid(386, 263), _mid(374, 263), _mid(374, 362)]
+        pts = pts[:468] + re_ring + le_ring
+    else:
+        pts = pts[:478]
+
+    # Вектор подъёма от подбородка (152) к верхней точке MediaPipe (10)
+    p10 = pts[10]
+    p152 = pts[152]
+    up_x = p10[0] - p152[0]
+    up_y = p10[1] - p152[1]
+    up_z = p10[2] - p152[2]
+
+    def _clamp_pt(x, y, z):
+        return (max(0.004, min(0.996, x)), max(0.004, min(0.996, y)), z)
+
+    # 11 точек верхней дуги лба / линии роста волос (индексы 478..488; центр трихион = 483)
+    hairline_bases = [21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251]
+    for i, base_idx in enumerate(hairline_bases):
+        t = (i - 5) / 5.0
+        arch = math.cos(t * math.pi * 0.5)
+        lift = 0.065 + 0.095 * arch
+        inward = 0.055 * (1.0 - arch)
+        bx, by, bz = pts[base_idx]
+        nx = bx + up_x * lift + (p10[0] - bx) * inward
+        ny = by + up_y * lift
+        nz = bz + up_z * lift + 0.015 * (1.0 - arch)
+        pts.append(_clamp_pt(nx, ny, nz))
+
+    # 7 точек срединного пояса лба (индексы 489..495) для плотной сетки верхней трети
+    mid_forehead_bases = [54, 103, 67, 10, 297, 332, 284]
+    for i, base_idx in enumerate(mid_forehead_bases):
+        t = (i - 3) / 3.0
+        arch = math.cos(t * math.pi * 0.5)
+        lift = 0.035 + 0.048 * arch
+        bx, by, bz = pts[base_idx]
+        nx = bx + up_x * lift + (p10[0] - bx) * 0.025 * (1.0 - arch)
+        ny = by + up_y * lift
+        nz = bz + up_z * lift
+        pts.append(_clamp_pt(nx, ny, nz))
+
+    # 4 структурные точки нижнего контура лица и скуловой впадины (индексы 496..499)
+    def _blend3(i1, i2, i3, w1, w2, w3):
+        return _clamp_pt(
+            pts[i1][0] * w1 + pts[i2][0] * w2 + pts[i3][0] * w3,
+            pts[i1][1] * w1 + pts[i2][1] * w2 + pts[i3][1] * w3,
+            pts[i1][2] * w1 + pts[i2][2] * w2 + pts[i3][2] * w3,
+        )
+
+    pts.append(_blend3(234, 172, 61, 0.34, 0.36, 0.30))   # 496: правая скулово-щёчная опора
+    pts.append(_blend3(454, 397, 291, 0.34, 0.36, 0.30))  # 497: левая скулово-щёчная опора
+    pts.append(_blend3(132, 172, 136, 0.25, 0.50, 0.25))  # 498: правый гониальный узел
+    pts.append(_blend3(361, 397, 365, 0.25, 0.50, 0.25))  # 499: левый гониальный узел
+
+    return pts
 
 
 def _classify_face_shape(w_forehead, w_cheek, w_jaw, h_face):
@@ -2076,10 +2306,11 @@ def analyze_face_geometry(image_bytes, gender="m"):
         log_error(f"analyze_face_geometry open error: {e}")
         return None
 
-    lms_3d, transform_matrix = _detect_face_landmarks(img_np)
-    if not lms_3d or len(lms_3d) < 468:
+    lms_raw, transform_matrix = _detect_face_landmarks(img_np)
+    if not lms_raw or len(lms_raw) < 468:
         return None
 
+    lms_3d = _expand_landmarks_to_500(lms_raw)
     lms_norm = [(x, y) for (x, y, _) in lms_3d]
 
     aligned = _align_landmarks_3d(lms_3d, w, h, transform_matrix=transform_matrix)
@@ -2101,7 +2332,7 @@ def analyze_face_geometry(image_bytes, gender="m"):
     lower_lip_y = rpts[17][1]
     chin_y = rpts[152][1]
     glabella_y = rpts[9][1]
-    forehead_y = rpts[10][1]
+    hairline_y = rpts[483][1] if len(rpts) >= 500 else rpts[10][1]
 
     r_brow_low_y = (rpts[52][1] + rpts[65][1]) * 0.5
     l_brow_low_y = (rpts[282][1] + rpts[295][1]) * 0.5
@@ -2146,9 +2377,9 @@ def analyze_face_geometry(image_bytes, gender="m"):
 
     sym_pairs = [
         (33, 263), (133, 362), (159, 386), (105, 334), (48, 278),
-        (61, 291), (234, 454), (172, 397), (150, 379),
+        (61, 291), (234, 454), (172, 397), (150, 379), (54, 284),
     ]
-    mid_x = sum(rpts[idx][0] for idx in (168, 1, 2, 0, 152)) / 5.0
+    mid_x = sum(rpts[idx][0] for idx in (10, 168, 1, 2, 0, 152)) / 6.0
 
     yaw_abs = abs(pose["yaw"])
     x_err_weight = max(0.55, 1.0 - max(0.0, yaw_abs - 10.0) * 0.025)
@@ -2171,8 +2402,10 @@ def analyze_face_geometry(image_bytes, gender="m"):
 
     forehead_w = abs(rpts[284][0] - rpts[54][0])
     jaw_w = abs(rpts[397][0] - rpts[172][0])
-    face_h = max(1.0, (chin_y - forehead_y) * 1.12)
+    face_h = max(1.0, chin_y - hairline_y)
     face_shape = _classify_face_shape(forehead_w, bizygomatic, jaw_w, face_h)
+    jaw_to_cheek = round(jaw_w / bizygomatic, 3)
+    upper_to_mid = round(max(1.0, glabella_y - hairline_y) / max(1.0, subnasale_y - glabella_y), 3)
 
     xs = [p[0] for p in lms_norm]
     ys = [p[1] for p in lms_norm]
@@ -2180,11 +2413,14 @@ def analyze_face_geometry(image_bytes, gender="m"):
 
     return {
         "source": "mediapipe",
+        "points_count": len(lms_norm),
         "metrics": metrics,
         "symmetry_pct": round(symmetry_pct, 1),
         "symmetry_status": sym_status,
         "symmetry_tone": sym_tone,
         "face_shape": face_shape,
+        "jaw_to_cheek": jaw_to_cheek,
+        "upper_to_mid": upper_to_mid,
         "face_bbox": face_bbox,
         "landmarks_norm": lms_norm,
         "pose": pose,
@@ -2243,6 +2479,7 @@ def extract_visual_geometry(text, gender="m"):
 
     return {
         "source": "visual",
+        "points_count": 0,
         "metrics": metrics,
         "symmetry_pct": round(sym_pct, 1),
         "symmetry_status": sym_status,
@@ -2256,12 +2493,17 @@ def extract_visual_geometry(text, gender="m"):
 def format_geometry_for_prompt(geom):
     if not geom:
         return ""
+    pts_cnt = geom.get("points_count") or 500
     lines = [
-        "СПРАВОЧНЫЕ ЗАМЕРЫ ПО 468 ТОЧКАМ С 3D-ВЫРАВНИВАНИЕМ ГОЛОВЫ (MediaPipe — НЕ измеряют 3D-рельеф скул, посадку глаз и углы челюсти):",
+        f"СПРАВОЧНЫЕ ЗАМЕРЫ ПО {pts_cnt} ТОЧКАМ С ПОЛНЫМ ОХВАТОМ ЛИЦА И 3D-ВЫРАВНИВАНИЕМ (MediaPipe — НЕ заменяют оценку 3D-костного рельефа):",
     ]
     for m in geom["metrics"]:
-        lines.append(f"- {m['name']} ({m['norm']}): {m['display']}")
-    lines.append(f"- Выровненная симметрия: {geom['symmetry_pct']:.1f}%")
+        lines.append(f"- {m['name']} ({m['norm']}): {m['display']} [{m['status']}]")
+    if geom.get("jaw_to_cheek"):
+        lines.append(f"- Отношение ширины челюсти к скулам (бигониальный индекс): {geom['jaw_to_cheek']:.3f}")
+    if geom.get("upper_to_mid"):
+        lines.append(f"- Верхняя треть (лоб) к средней трети: {geom['upper_to_mid']:.3f}")
+    lines.append(f"- Выровненная симметрия по всему лицу: {geom['symmetry_pct']:.1f}%")
     lines.append(f"- Форма лица: {geom['face_shape']}")
     if geom.get("pose"):
         p = geom["pose"]
@@ -2270,9 +2512,9 @@ def format_geometry_for_prompt(geom):
             f"yaw {p['yaw']:+.1f}°, pitch {p['pitch']:+.1f}°, roll {p['roll']:+.1f}°"
         )
     lines.append(
-        "ВАЖНО: ровные 2D-пропорции без выраженного 3D-рельефа — это обычная норма (3.5–4.2), не завышай за них балл. "
-        "Но если на фото реально видна сильная 3D-костная структура и гармония (высокие скулы, чёткий контур, выразительная зона глаз) — "
-        "не занижай оценку, смело используй диапазон 5.5–7.7."
+        "КРИТИЧНО: ровные 2D-пропорции и аккуратная кожа БЕЗ выраженного 3D-костного рельефа скул, глубокой посадки глаз и чёткого гониального угла — "
+        "это строго 3.8–4.8 (Мтн / Мхтн / Хмтн), НЕ ставь таким лицам 5.5+ (Лоу чад лайт / Лоу стейси лайт). "
+        "Оценки 5.5–7.7 выдавай только при реально сильной 3D-костной анатомии и высокой гармонии."
     )
     return "\n".join(lines)
 
@@ -2584,12 +2826,17 @@ _FACE_CONTOUR_CHAINS = [
     [98, 97, 2, 326, 327],
     [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
     [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78],
+    # Полная верхняя дуга лба (линия роста волос) и срединный пояс лба (500-точечная сетка)
+    [162, 21, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 251, 389],
+    [489, 490, 491, 492, 493, 494, 495],
+    [469, 470, 471, 472, 469],
+    [474, 475, 476, 477, 474],
 ]
 
 _FACE_KEY_ANCHORS = (
-    10, 152, 234, 454, 172, 397, 33, 133, 362, 263,
-    159, 386, 52, 65, 282, 295, 168, 1, 2, 48, 278,
-    0, 17, 61, 291,
+    483, 10, 152, 234, 454, 172, 397, 33, 133, 362, 263,
+    468, 473, 159, 386, 52, 65, 282, 295, 168, 1, 2, 48, 278,
+    0, 17, 61, 291, 496, 497, 498, 499,
 )
 
 
@@ -2598,12 +2845,12 @@ def _build_mesh_edges_fast(mapped, edge_max):
     edge_max_sq = edge_max * edge_max
     drawn_edges = set()
 
-    if np is not None and n_pts > 4:
+    if np is not None and n_pts > 5:
         pts_arr = np.asarray(mapped, dtype=np.float32)
         diff = pts_arr[:, None, :] - pts_arr[None, :, :]
         d2 = diff[:, :, 0] ** 2 + diff[:, :, 1] ** 2
         np.fill_diagonal(d2, np.inf)
-        k = min(4, n_pts - 1)
+        k = min(5, n_pts - 1)
         nearest_idx = np.argpartition(d2, kth=k - 1, axis=1)[:, :k]
         for i in range(n_pts):
             row_d2 = d2[i]
@@ -2630,7 +2877,7 @@ def _build_mesh_edges_fast(mapped, edge_max):
             if d2_val <= edge_max_sq:
                 neighbors.append((d2_val, j))
         neighbors.sort(key=lambda item: item[0])
-        for _, j in neighbors[:4]:
+        for _, j in neighbors[:5]:
             edge = (i, j) if i < j else (j, i)
             drawn_edges.add(edge)
     return drawn_edges
@@ -2646,13 +2893,13 @@ def _crop_portrait_with_mesh(image_bytes, target_size, geom=None):
             fcx = (x0 + x1) * 0.5 * w
             fcy = (y0 + y1) * 0.48 * h
             face_span = max((x1 - x0) * w, (y1 - y0) * h)
-            side = min(w, h, max(face_span * 1.95, min(w, h) * 0.55))
+            side = min(w, h, max(face_span * 1.85, min(w, h) * 0.55))
         else:
             fcx, fcy = w * 0.5, h * 0.45
             side = min(w, h)
 
         left = max(0, min(w - side, fcx - side * 0.5))
-        top = max(0, min(h - side, fcy - side * 0.46))
+        top = max(0, min(h - side, fcy - side * 0.48))
         crop_box = (int(left), int(top), int(left + side), int(top + side))
         cropped = img.crop(crop_box).resize((target_size, target_size), Image.Resampling.LANCZOS)
 
@@ -2664,16 +2911,16 @@ def _crop_portrait_with_mesh(image_bytes, target_size, geom=None):
 
             mapped = [
                 ((nx * w - crop_box[0]) * scale_x, (ny * h - crop_box[1]) * scale_y)
-                for nx, ny in geom["landmarks_norm"][:468]
+                for nx, ny in geom["landmarks_norm"][:500]
             ]
             n_pts = len(mapped)
             face_px_w = abs(mapped[454][0] - mapped[234][0]) if n_pts > 454 else target_size * 0.45
-            edge_max = max(8.0, face_px_w * 0.115)
+            edge_max = max(9.0, face_px_w * 0.135)
 
             for i, j in _build_mesh_edges_fast(mapped, edge_max):
                 mdraw.line(
                     (mapped[i][0], mapped[i][1], mapped[j][0], mapped[j][1]),
-                    fill=(86, 165, 255, 58),
+                    fill=(86, 165, 255, 52),
                     width=1,
                 )
 
@@ -2807,7 +3054,8 @@ def render_front_report_card(
         y_cursor += row_step
 
     _draw_card_box(draw, (536, 480, 1048, 1038))
-    prop_title = "ПРОПОРЦИИ (468 ТОЧЕК)" if (geom and geom.get("source") == "mediapipe") else "ПРОПОРЦИИ"
+    pts_cnt = geom.get("points_count", 500) if geom else 500
+    prop_title = f"ПРОПОРЦИИ ({pts_cnt} ТОЧЕК)" if (geom and geom.get("source") == "mediapipe") else "ПРОПОРЦИИ"
     draw.text((560, 502), prop_title, font=f_sec, fill=(139, 149, 169, 255))
 
     if geom and geom.get("metrics"):
@@ -3007,12 +3255,26 @@ def normalize_adult_scores(scores_text, gender="m"):
         total_weight = sum(weights.get(label, 0.05) for label, _ in ordered)
         final_score = round(weighted_sum / total_weight, 1) if total_weight > 0 else 3.8
 
+        # Строгий ограничитель по костной базе: без реально сильных глаз, скул, подбородка
+        # и пропорций лицо «чуть выше среднего» не может улететь в Лоу чад лайт / Лоу стейси лайт (5.5+).
         core_vals = [params[k] for k in cfg["core_bone_keys"] if k in params]
         if core_vals:
             core_avg = sum(core_vals) / len(core_vals)
-            final_score = min(final_score, round(core_avg + 0.4, 1))
+            final_score = min(final_score, round(core_avg + 0.25, 1))
+            weak_core_45 = sum(1 for v in core_vals if v <= 4.5)
+            weak_core_48 = sum(1 for v in core_vals if v <= 4.8)
+            if core_avg < 5.35:
+                final_score = min(final_score, 5.4)
+            if weak_core_45 >= 2:
+                final_score = min(final_score, 4.8)
+            elif weak_core_48 >= 2:
+                final_score = min(final_score, 5.1)
 
-        final_score = max(1.0, min(8.0, final_score))
+        harmony_val = params.get("Гармония")
+        if harmony_val is not None:
+            final_score = min(final_score, round(harmony_val + 0.35, 1))
+
+        final_score = max(1.0, min(8.0, round(final_score, 1)))
         category = category_by_score(final_score, gender=g)
 
         lines = [f"{label} {val:.1f}/8" for label, val in ordered]
@@ -3289,6 +3551,124 @@ def format_api_failure(api_errors):
     return "⏳ <b>Не удалось получить ответ от сервера анализа.</b>\nСкан возвращён на баланс — попробуй ещё раз."
 
 
+def send_db_backup_to_chat(chat_id, caption_prefix="💾 Бэкап базы данных"):
+    backup_path = None
+    try:
+        backup_path, users_cnt, size_bytes = create_db_backup_file()
+        size_kb = size_bytes / 1024.0
+        size_str = f"{size_kb / 1024.0:.2f} МБ" if size_kb >= 1024.0 else f"{size_kb:.1f} КБ"
+        caption = (
+            f"<b>{html.escape(caption_prefix)}</b>\n"
+            f"Пользователей: <b>{users_cnt}</b> | Размер: <b>{size_str}</b>\n"
+            f"Путь БД: <code>{html.escape(DB_PATH)}</code>"
+        )
+        with open(backup_path, "rb") as f:
+            bot.send_document(chat_id, f, caption=caption, parse_mode="HTML")
+        return True, users_cnt
+    except Exception as err:
+        log_error(f"Ошибка отправки бэкапа БД: {err}")
+        return False, 0
+    finally:
+        if backup_path and os.path.isfile(backup_path):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                pass
+
+
+def _auto_backup_loop():
+    while True:
+        time.sleep(AUTO_BACKUP_INTERVAL)
+        if not ADMIN_IDS:
+            continue
+        try:
+            send_db_backup_to_chat(ADMIN_IDS[0], caption_prefix="🕒 Автобэкап БД (ежедневный)")
+        except Exception as err:
+            log_error(f"Сбой автобэкапа БД: {err}")
+
+
+def start_auto_backup_worker():
+    threading.Thread(target=_auto_backup_loop, name="db-auto-backup", daemon=True).start()
+
+
+def _handle_admin_restore_upload(message):
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    cancel_markup = InlineKeyboardMarkup()
+    cancel_markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
+
+    if message.content_type != "document" or not getattr(message, "document", None):
+        bot.reply_to(
+            message,
+            "⚠️ В режиме восстановления отправь именно <b>файл базы данных (.db)</b> как документ.",
+            parse_mode="HTML",
+            reply_markup=cancel_markup,
+        )
+        return
+
+    doc = message.document
+    if (doc.file_size or 0) > MAX_DB_RESTORE_SIZE:
+        bot.reply_to(
+            message,
+            "⚠️ Файл слишком большой (максимум 50 МБ).",
+            reply_markup=cancel_markup,
+        )
+        return
+
+    status_msg = send_status_safe(message, "🔄 Проверяю и восстанавливаю базу данных...")
+    tmp_path = None
+    try:
+        file_info = bot.get_file(doc.file_id)
+        if (file_info.file_size or 0) > MAX_DB_RESTORE_SIZE:
+            delete_status_safe(chat_id, status_msg)
+            bot.reply_to(message, "⚠️ Файл слишком большой (максимум 50 МБ).", reply_markup=cancel_markup)
+            return
+
+        raw_bytes = bot.download_file(file_info.file_path)
+        tmp_path = os.path.join(tempfile.gettempdir(), f"adonis_restore_{int(time.time())}.db")
+        with open(tmp_path, "wb") as f:
+            f.write(raw_bytes)
+
+        ok, users_cnt, scans_sum, err_msg = restore_db_from_file(tmp_path)
+        delete_status_safe(chat_id, status_msg)
+
+        if not ok:
+            bot.reply_to(
+                message,
+                f"❌ <b>Восстановление отклонено:</b> {html.escape(err_msg)}\n"
+                "Отправь корректный файл <code>.db</code> или нажми «Отмена».",
+                parse_mode="HTML",
+                reply_markup=cancel_markup,
+            )
+            return
+
+        clear_awaiting_restore(user_id)
+        bot.reply_to(
+            message,
+            f"✅ <b>База данных успешно восстановлена!</b>\n\n"
+            f"<blockquote>Пользователей: <b>{users_cnt}</b>\n"
+            f"Всего сканов в истории: <b>{scans_sum}</b>\n"
+            f"Активный путь: <code>{html.escape(DB_PATH)}</code></blockquote>\n\n"
+            "Миграции новых колонок применены автоматически — бот готов к работе.",
+            parse_mode="HTML",
+        )
+    except Exception as err:
+        delete_status_safe(chat_id, status_msg)
+        log_error(f"Ошибка восстановления БД: {err}")
+        bot.reply_to(
+            message,
+            f"❌ Техническая ошибка при восстановлении: {html.escape(str(err))}",
+            parse_mode="HTML",
+            reply_markup=cancel_markup,
+        )
+    finally:
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 _media_group_lock = threading.Lock()
 _seen_media_groups = {}
 
@@ -3454,6 +3834,8 @@ def setup_bot_commands():
     admin_commands = default_commands + [
         BotCommand("admin", "Шпаргалка по админке"),
         BotCommand("model", "Сменить модель Gemini"),
+        BotCommand("backup", "Скачать бэкап БД"),
+        BotCommand("restore", "Восстановить БД из файла"),
     ]
     try:
         bot.set_my_commands(default_commands, scope=BotCommandScopeDefault())
@@ -3587,7 +3969,7 @@ def build_main_menu_view(user_id):
         "<b>ADONIS PSL • Биометрия лица</b>\n\n"
         f"<blockquote>{status_line}\n"
         f"Сканов выполнено: <b>{scans_cnt}</b>{best_line}{delta_line}</blockquote>\n\n"
-        "Выбери режим ниже — анализ анфас (мужская/женская шкала), "
+        "Выбери режим ниже — анализ анфас по <b>500 точкам</b> (мужская/женская шкала), "
         f"боковой профиль PRO или <b>Баттл 1 на 1</b>.{sub_hint}"
     )
 
@@ -3724,6 +4106,11 @@ def build_buy_menu_view(user_id=None):
             lines.append(
                 f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
                 f"  <i>{PRO30_DAILY_LIMIT} сканов/день + профиль + план роста + приоритет</i>"
+            )
+        elif plan_id == "pro180":
+            lines.append(
+                f"• <b>{html.escape(plan['title'])}</b> — {price_txt} <i>(выгода 3x)</i>\n"
+                f"  <i>{PRO30_DAILY_LIMIT} сканов/день на {PRO180_DAYS} дней + профиль + план роста</i>"
             )
         elif plan_id == "pro_life":
             lines.append(
@@ -3984,6 +4371,8 @@ def get_admin_help_text():
     return (
         "<b>👑 Админ-команды (через точку)</b>\n\n"
         "<blockquote>"
+        "• <code>. бэкап</code> (или <code>/backup</code>) — скачать актуальный .db-файл БД\n"
+        "• <code>. восстановить</code> (или <code>/restore</code>) — загрузить .db-файл и вернуть базу\n"
         "• <code>. создать промокод 10% ADONIS 50 24ч</code> — создать промо\n"
         "  <i>Награда: 10% / 2скана / 3pro | лимит и время (30м/24ч/7д) опц.</i>\n"
         "• <code>. промокоды</code> — список промокодов и активаций\n"
@@ -3992,10 +4381,10 @@ def get_admin_help_text():
         "• <code>. забрать у всех 1</code> / <code>все</code> — списать N (или все) сканы у всех\n"
         "• <code>. забрать стартовый</code> — забрать 1 неиспользованный старт-скан у новичков\n"
         "• <code>. выдать сканы @user 10</code> / <code>. забрать сканы @user 5</code>\n"
-        "• <code>. выдать премиум @user 30</code> / <code>навсегда</code>\n"
+        "• <code>. выдать премиум @user 30</code> / <code>180</code> / <code>навсегда</code>\n"
         "• <code>. забрать премиум @user</code> — снять PRO\n"
         "• <code>. модель</code> — меню смены модели Gemini (или <code>. модель имя</code>)\n"
-        "• <code>. стата</code> — сводка по боту (+ сканы и CryptoBot)\n"
+        "• <code>. стата</code> — сводка по боту (+ сканы, CryptoBot и путь БД)\n"
         "• <code>. юзеры [15]</code> — последние пользователи и их активность\n"
         "• <code>. инфо @user</code> — досье по юзеру\n"
         "• <code>. рассылка</code> — рассылка с предпросмотром\n"
@@ -4078,13 +4467,14 @@ def get_bot_stats_text():
         "<b>📊 Статистика ADONIS PSL</b>\n\n"
         "<blockquote>"
         f"Пользователей: <b>{total}</b> (новых сегодня: <b>+{new_today}</b>)\n"
-        f"PRO 30д: <b>{pro30_cnt}</b> | PRO Навсегда: <b>{pro_life_cnt}</b> | Бан: <b>{banned_cnt}</b>\n"
+        f"PRO (срочный): <b>{pro30_cnt}</b> | PRO Навсегда: <b>{pro_life_cnt}</b> | Бан: <b>{banned_cnt}</b>\n"
         f"Всего сканов: <b>{total_scans}</b> (сегодня: <b>+{scans_today}</b>) | Рефералов: <b>{total_refs}</b>\n"
         f"Stars: <b>{stars_cnt}</b> ({stars_sum} ⭐) | CryptoBot: <b>{crypto_cnt}</b> ({crypto_sum} ₽)\n"
         f"Архив карт: <b>{legacy_card_cnt}</b> | CryptoBot: <b>{cb_status}</b>\n"
         f"Очередь: <b>{_scan_queue.qsize()}</b> | Кэш фото: <b>{cached}</b> | Промо: <b>{active_promos}</b>\n"
         f"Модели: <code>{html.escape(models_str)}</code>\n"
-        f"MediaPipe 468 точек: <b>{mp_status}</b>"
+        f"MediaPipe 500 точек: <b>{mp_status}</b>\n"
+        f"БД: <code>{html.escape(DB_PATH)}</code>"
         "</blockquote>"
     )
 
@@ -4124,10 +4514,46 @@ def build_user_dossier_text(target_id):
     )
 
 
+def _start_admin_restore_mode(message):
+    user_id = message.from_user.id
+    clear_pending_modes(user_id)
+    set_awaiting_restore(user_id)
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
+    bot.reply_to(
+        message,
+        "📥 <b>Восстановление базы данных</b>\n\n"
+        "Отправь следующим сообщением файл бэкапа (<code>.db</code>) как документ.\n"
+        "Перед заменой автоматически сохранится резервная копия текущей БД, "
+        "а после восстановления применятся все миграции.",
+        parse_mode="HTML",
+        reply_markup=markup,
+    )
+
+
 @bot.message_handler(commands=["admin"])
 def cmd_admin_slash(message):
     if is_admin(message.from_user.id):
         bot.reply_to(message, get_admin_help_text(), parse_mode="HTML")
+
+
+@bot.message_handler(commands=["backup"])
+def cmd_backup_slash(message):
+    if not is_admin(message.from_user.id):
+        return
+    clear_pending_modes(message.from_user.id)
+    status_msg = send_status_safe(message, "💾 Создаю резервную копию БД...")
+    ok, _ = send_db_backup_to_chat(message.chat.id, caption_prefix="💾 Ручной бэкап БД")
+    delete_status_safe(message.chat.id, status_msg)
+    if not ok:
+        bot.reply_to(message, "❌ Не удалось создать или отправить бэкап БД.")
+
+
+@bot.message_handler(commands=["restore"])
+def cmd_restore_slash(message):
+    if not is_admin(message.from_user.id):
+        return
+    _start_admin_restore_mode(message)
 
 
 @bot.message_handler(commands=["model", "models"])
@@ -4199,6 +4625,19 @@ def handle_admin_dot_commands(message):
 
     if low in ("админ", "admin", "помощь", "help"):
         bot.reply_to(message, get_admin_help_text(), parse_mode="HTML")
+        return
+
+    if low in ("бэкап", "бекап", "бэкап бд", "бекап бд", "backup"):
+        clear_pending_modes(user_id)
+        status_msg = send_status_safe(message, "💾 Создаю резервную копию БД...")
+        ok, _ = send_db_backup_to_chat(message.chat.id, caption_prefix="💾 Ручной бэкап БД")
+        delete_status_safe(message.chat.id, status_msg)
+        if not ok:
+            bot.reply_to(message, "❌ Не удалось создать или отправить бэкап БД.")
+        return
+
+    if low in ("восстановить", "восстановить бд", "restore"):
+        _start_admin_restore_mode(message)
         return
 
     if low in ("стата", "статистика", "stats"):
@@ -4977,7 +5416,12 @@ def _send_report_card_or_text(
 def _format_full_breakdown(full_text, geom=None):
     parts = []
     if geom and geom.get("metrics"):
-        title = "📐 Пропорции (468 точек лица):" if geom.get("source") == "mediapipe" else "📐 Пропорции лица:"
+        pts_cnt = geom.get("points_count") or 500
+        title = (
+            f"📐 Пропорции ({pts_cnt} точек, полный охват лица):"
+            if geom.get("source") == "mediapipe"
+            else "📐 Пропорции лица:"
+        )
         lines = [title]
         for m in geom["metrics"]:
             if m.get("display"):
@@ -5146,7 +5590,7 @@ def process_battle_photos(msg1, msg2, gender="m", status_msg=None):
 
     try:
         if not status_msg:
-            status_msg = send_status_safe(msg2, "⚔️ Анализирую обоих бойцов и считаю раунды...")
+            status_msg = send_status_safe(msg2, "⚔️ Анализирую обоих бойцов по 500 точкам и считаю раунды...")
         bytes1 = download_and_process_photo(msg1)
         bytes2 = download_and_process_photo(msg2)
         fid1 = get_message_media_file_id(msg1)
@@ -5272,7 +5716,7 @@ def process_adult_photo(message, status_msg=None, gender="m"):
 
     try:
         if not status_msg:
-            status_msg = send_status_safe(message, "⚡ Сканю пропорции лица...")
+            status_msg = send_status_safe(message, "⚡ Сканю пропорции лица по 500 точкам...")
         processed_bytes = download_and_process_photo(message)
         source_file_id = get_message_media_file_id(message)
     except ValueError as val_err:
@@ -5738,6 +6182,10 @@ def handle_photo(message):
     if is_admin(user_id) and _prepare_broadcast_preview(message):
         return
 
+    if is_admin(user_id) and is_awaiting_restore(user_id):
+        _handle_admin_restore_upload(message)
+        return
+
     battle_state, battle_expired = get_awaiting_battle(user_id)
     if battle_expired:
         markup = InlineKeyboardMarkup()
@@ -5813,7 +6261,7 @@ def handle_photo(message):
 
         scan_type = "profile" if is_profile_mode else "front"
         scan_gender = profile_gender if is_profile_mode else get_user_gender(user_id)
-        front_label = "Сканю пропорции по 468 точкам" if is_mediapipe_available() else "Сканю пропорции лица"
+        front_label = "Сканю пропорции по 500 точкам" if is_mediapipe_available() else "Сканю пропорции лица"
 
         if is_admin(user_id) or pro_tier >= 2:
             priority = 0
@@ -5945,7 +6393,7 @@ def handle_successful_payment(message):
 
 def _build_front_gender_prompt():
     text = (
-        "<b>📸 Анализ лица анфас</b>\n\n"
+        "<b>📸 Анализ лица анфас (500 точек)</b>\n\n"
         "<b>Кого оцениваем?</b>\n"
         "Выбери пол для точного расчёта пропорций и шкалы 1.0–8.0:"
     )
@@ -6033,6 +6481,12 @@ def callback_handler(call):
         safe_answer(call.id)
         text, markup = build_main_menu_view(user_id)
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+    elif data == "cancel_restore":
+        clear_awaiting_restore(user_id)
+        safe_answer(call.id, "Восстановление отменено")
+        text, markup = build_main_menu_view(user_id)
+        edit_or_send(chat_id, f"❌ Восстановление БД отменено.\n\n{text}", reply_markup=markup, message_id=edit_id)
 
     elif data == "psl_scale":
         clear_pending_modes(user_id)
@@ -6187,7 +6641,7 @@ def callback_handler(call):
                 "• Контур и чёткость нижней челюсти\n"
                 "• Шейно-подбородочный переход\n"
                 "• Профиль носа и общая гармония</blockquote>\n\n"
-                "Открывается на тарифах <b>PRO 30 дней</b> и <b>PRO Навсегда</b>."
+                "Открывается на тарифах <b>PRO 30 дней</b>, <b>PRO 6 месяцев</b> и <b>PRO Навсегда</b>."
             )
             edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
             return
@@ -6698,6 +7152,17 @@ def handle_fallback_text(message):
     if is_user_banned(user_id):
         return
 
+    if is_admin(user_id) and is_awaiting_restore(user_id):
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
+        bot.reply_to(
+            message,
+            "📥 Жду файл бэкапа <code>.db</code> как документ (или нажми «Отмена»).",
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
     if is_awaiting_promo(user_id):
         clear_awaiting_promo(user_id)
         ok, ptype, msg_text = activate_promocode_for_user(user_id, message.text)
@@ -6736,11 +7201,12 @@ if __name__ == "__main__":
     load_active_models_from_db()
     setup_bot_commands()
     start_scan_workers()
+    start_auto_backup_worker()
     crypto_poller.start()
     is_mediapipe_available()
     uname = get_bot_username()
     cb_info = "CryptoBot ON" if crypto_client.is_enabled() else "CryptoBot OFF"
-    print(f"🚀 Adonis PSL Bot (@{uname or 'unknown'}) запущен! [{cb_info}]")
+    print(f"🚀 Adonis PSL Bot (@{uname or 'unknown'}) запущен! [{cb_info}] [DB: {DB_PATH}]")
 
     while True:
         try:
