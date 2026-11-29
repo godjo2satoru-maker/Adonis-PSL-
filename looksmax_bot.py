@@ -30,6 +30,7 @@ from adonis_config import (
     build_adult_prompt,
     calibrate_single_score,
     category_by_score,
+    compute_geometry_biometric_score,
     evaluate_mediapipe_metrics,
     get_gender_config,
     get_growth_plan_prompt,
@@ -197,9 +198,11 @@ else:
 CHANNEL_SUB_BONUS = 1
 
 DEFAULT_FREE_LIMIT = 0
-REFERRAL_BONUS = 1
+REFERRAL_BONUS = 0
+PRO7_DAILY_LIMIT = 10
 PRO30_DAILY_LIMIT = 15
 PRO_LIFE_DAILY_LIMIT = 20
+PRO7_DAYS = 7
 PRO30_DAYS = 30
 PRO180_DAYS = 180
 PROFILE_WAIT_TTL = 1800
@@ -210,9 +213,9 @@ AUTO_BACKUP_INTERVAL = 86400
 BATTLE_SCAN_COST = 2
 
 REF_MILESTONES = [
-    (3, 1),
-    (10, 7),
-    (25, 30),
+    (5, 1),
+    (15, 7),
+    (35, 30),
 ]
 
 PLANS = {
@@ -231,6 +234,14 @@ PLANS = {
         "rub": 129,
         "type": "pack",
         "amount": 15,
+    },
+    "pro7": {
+        "title": "✨ PRO на неделю",
+        "desc": f"До {PRO7_DAILY_LIMIT} сканов/день, анализ профиля, план роста и повышенный приоритет на {PRO7_DAYS} дней",
+        "stars": 120,
+        "rub": 250,
+        "type": "pro7",
+        "amount": PRO7_DAYS,
     },
     "pro30": {
         "title": f"👑 PRO на {PRO30_DAYS} дней",
@@ -251,7 +262,7 @@ PLANS = {
     "pro_life": {
         "title": "💎 PRO Навсегда",
         "desc": f"До {PRO_LIFE_DAILY_LIMIT} сканов/день, анализ профиля, топ-приоритет и все будущие функции",
-        "stars": 1000,
+        "stars": 1500,
         "rub": 2000,
         "type": "pro_life",
         "amount": 0,
@@ -260,6 +271,7 @@ PLANS = {
 
 MAX_IMAGE_FILE_SIZE = 15 * 1024 * 1024
 MAX_DB_RESTORE_SIZE = 50 * 1024 * 1024
+PHOTO_CACHE_LIMIT = 10000
 SCAN_WORKERS = 3
 MAX_SCAN_QUEUE_SIZE = 60
 
@@ -625,6 +637,7 @@ def init_db():
                 is_premium INTEGER DEFAULT 0,
                 pro_tier INTEGER DEFAULT 0,
                 pro_until INTEGER DEFAULT 0,
+                pro_source TEXT DEFAULT '',
                 is_adult INTEGER DEFAULT 0,
                 is_banned INTEGER DEFAULT 0,
                 referred_by INTEGER DEFAULT NULL,
@@ -913,6 +926,7 @@ def ensure_user_columns():
             ("daily_reset_date", "TEXT DEFAULT ''"),
             ("pro_tier", "INTEGER DEFAULT 0"),
             ("pro_until", "INTEGER DEFAULT 0"),
+            ("pro_source", "TEXT DEFAULT ''"),
             ("scans_count", "INTEGER DEFAULT 0"),
             ("best_score", "REAL DEFAULT 0.0"),
             ("last_score", "REAL DEFAULT 0.0"),
@@ -931,6 +945,92 @@ def ensure_user_columns():
             UPDATE users
             SET pro_tier = 2, pro_until = 0
             WHERE is_premium = 1 AND COALESCE(pro_tier, 0) = 0
+            """
+        )
+
+        # Автозаполнение источника PRO для уже существующих подписчиков (из платежей, рефералок и промо)
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = (
+                SELECT plan_id FROM stars_payments
+                WHERE stars_payments.user_id = users.user_id
+                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                ORDER BY created_at DESC LIMIT 1
+            )
+            WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
+              AND EXISTS (
+                  SELECT 1 FROM stars_payments
+                  WHERE stars_payments.user_id = users.user_id
+                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+              )
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = (
+                SELECT plan_id FROM crypto_payments
+                WHERE crypto_payments.user_id = users.user_id
+                  AND status = 'paid'
+                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                ORDER BY paid_at DESC LIMIT 1
+            )
+            WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
+              AND EXISTS (
+                  SELECT 1 FROM crypto_payments
+                  WHERE crypto_payments.user_id = users.user_id
+                    AND status = 'paid'
+                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+              )
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = (
+                SELECT plan_id FROM payment_requests
+                WHERE payment_requests.user_id = users.user_id
+                  AND status = 'approved'
+                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                ORDER BY id DESC LIMIT 1
+            )
+            WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
+              AND EXISTS (
+                  SELECT 1 FROM payment_requests
+                  WHERE payment_requests.user_id = users.user_id
+                    AND status = 'approved'
+                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+              )
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = 'ref'
+            WHERE COALESCE(pro_tier, 0) IN (1, 3)
+              AND COALESCE(pro_source, '') = ''
+              AND COALESCE(ref_milestone_claimed, 0) > 0
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = 'promo'
+            WHERE COALESCE(pro_tier, 0) IN (1, 3)
+              AND COALESCE(pro_source, '') = ''
+              AND EXISTS (
+                  SELECT 1 FROM promo_uses pu
+                  JOIN promocodes pc ON pc.code = pu.code
+                  WHERE pu.user_id = users.user_id AND pc.promo_type = 'pro_days'
+              )
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE users
+            SET pro_source = 'admin'
+            WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
             """
         )
 
@@ -1020,6 +1120,38 @@ def set_user_gender(user_id, gender):
     return g
 
 
+PRO_SOURCE_LABELS = {
+    "pro7": "💳 куплен (неделя)",
+    "pro30": "💳 куплен (месяц)",
+    "pro180": "💳 куплен (6 мес.)",
+    "pro_life": "💎 куплен (навсегда)",
+    "ref": "🤝 за друзей",
+    "promo": "🎁 по промокоду",
+    "admin": "👑 выдан админом",
+}
+
+
+def format_pro_source(source, pro_tier=0):
+    key = (source or "").strip().lower()
+    if key in PRO_SOURCE_LABELS:
+        return PRO_SOURCE_LABELS[key]
+    if pro_tier == 2:
+        return "💎 Навсегда"
+    if pro_tier == 3:
+        return "✨ Неделя"
+    if pro_tier == 1:
+        return "👑 PRO"
+    return "—"
+
+
+def get_user_pro_source(user_id):
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(pro_source, '') FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+    return (row[0] or "").strip().lower() if row else ""
+
+
 def register_user_if_new(tg_user, referrer_id=None):
     user_id = tg_user.id
     uname = (getattr(tg_user, "username", "") or "").lstrip("@").lower()
@@ -1062,19 +1194,29 @@ def register_user_if_new(tg_user, referrer_id=None):
         )
 
         if cursor.rowcount > 0 and valid_referrer is not None:
-            cursor.execute(
-                """
-                UPDATE users
-                SET free_limit = free_limit + ?,
-                    referrals_count = COALESCE(referrals_count, 0) + 1
-                WHERE user_id = ?
-                """,
-                (REFERRAL_BONUS, valid_referrer),
-            )
+            if REFERRAL_BONUS > 0:
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET free_limit = free_limit + ?,
+                        referrals_count = COALESCE(referrals_count, 0) + 1
+                    WHERE user_id = ?
+                    """,
+                    (REFERRAL_BONUS, valid_referrer),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = COALESCE(referrals_count, 0) + 1
+                    WHERE user_id = ?
+                    """,
+                    (valid_referrer,),
+                )
             cursor.execute(
                 """
                 SELECT COALESCE(referrals_count, 0), COALESCE(ref_milestone_claimed, 0),
-                       COALESCE(pro_tier, 0), COALESCE(pro_until, 0)
+                       COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '')
                 FROM users WHERE user_id = ?
                 """,
                 (valid_referrer,),
@@ -1082,12 +1224,17 @@ def register_user_if_new(tg_user, referrer_id=None):
             row = cursor.fetchone()
             milestone_notes = []
             if row:
-                new_refs, claimed, cur_tier, cur_until = row
+                new_refs, claimed, cur_tier, cur_until, cur_source = row
+                had_active_paid = (
+                    cur_tier in (1, 3)
+                    and cur_until > now
+                    and (cur_source or "").strip().lower() in ("pro7", "pro30", "pro180")
+                )
                 new_claimed = claimed
                 for req_refs, pro_days in REF_MILESTONES:
                     if new_refs >= req_refs and claimed < req_refs:
                         new_claimed = req_refs
-                        if cur_tier >= 2:
+                        if cur_tier == 2:
                             bonus_scans = max(2, pro_days)
                             cursor.execute(
                                 "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
@@ -1097,12 +1244,13 @@ def register_user_if_new(tg_user, referrer_id=None):
                                 f"🏆 Ступень <b>{req_refs} друзей</b>: +{bonus_scans} доп. сканов (у тебя уже PRO Навсегда)!"
                             )
                         else:
-                            base = max(now, cur_until) if cur_tier == 1 else now
+                            base = max(now, cur_until) if cur_tier in (1, 3) else now
                             cur_until = base + pro_days * 86400
                             cur_tier = 1
+                            new_source = cur_source if had_active_paid else "ref"
                             cursor.execute(
-                                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ? WHERE user_id = ?",
-                                (cur_until, valid_referrer),
+                                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
+                                (cur_until, new_source, valid_referrer),
                             )
                             milestone_notes.append(
                                 f"🏆 Ступень <b>{req_refs} друзей</b>: активирован <b>PRO на {pro_days} дн.</b> (до {format_date_from_ts(cur_until)})!"
@@ -1245,12 +1393,11 @@ def get_user_access(user_id):
                 "UPDATE users SET pro_tier = 2, pro_until = 0 WHERE user_id = ?",
                 (user_id,),
             )
-
-        if pro_tier == 1 and pro_until > 0 and now >= pro_until:
+        if pro_tier in (1, 3) and pro_until > 0 and now >= pro_until:
             pro_tier = 0
             pro_until = 0
             cursor.execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '' WHERE user_id = ?",
                 (user_id,),
             )
 
@@ -1258,10 +1405,12 @@ def get_user_access(user_id):
 
 
 def get_pro_daily_limit_for_tier(pro_tier):
-    if pro_tier >= 2:
+    if pro_tier == 2:
         return PRO_LIFE_DAILY_LIMIT
     if pro_tier == 1:
         return PRO30_DAILY_LIMIT
+    if pro_tier == 3:
+        return PRO7_DAILY_LIMIT
     return 0
 
 
@@ -1300,24 +1449,33 @@ def apply_plan_to_user(user_id, plan_id):
         cursor = conn.cursor()
         if plan["type"] == "pro_life":
             cursor.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'pro_life' WHERE user_id = ?",
                 (user_id,),
             )
-        elif plan["type"] == "pro30":
+        elif plan["type"] in ("pro30", "pro7"):
             cursor.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0) FROM users WHERE user_id = ?",
+                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '') FROM users WHERE user_id = ?",
                 (user_id,),
             )
             row = cursor.fetchone()
             cur_tier = row[0] if row else 0
             cur_until = row[1] if row else 0
-            if cur_tier >= 2:
+            cur_source = (row[2] or "").strip().lower() if row else ""
+            if cur_tier == 2:
                 return
-            base = max(now, cur_until) if cur_tier == 1 else now
+            base = max(now, cur_until) if cur_tier in (1, 3) else now
             new_until = base + plan["amount"] * 86400
+            if plan["type"] == "pro7":
+                # Если уже активен более высокий PRO (15/день), продлеваем срок без понижения лимита
+                keep_higher = cur_tier == 1 and cur_until > now
+                new_tier = 1 if keep_higher else 3
+                new_source = cur_source if (keep_higher and cur_source in ("pro30", "pro180")) else "pro7"
+            else:
+                new_tier = 1
+                new_source = plan_id
             cursor.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ? WHERE user_id = ?",
-                (new_until, user_id),
+                "UPDATE users SET is_premium = 1, pro_tier = ?, pro_until = ?, pro_source = ? WHERE user_id = ?",
+                (new_tier, new_until, new_source, user_id),
             )
         else:
             cursor.execute(
@@ -1668,9 +1826,10 @@ def cache_put(
                 SELECT photo_hash
                 FROM photo_cache
                 ORDER BY last_used DESC
-                LIMIT 400
+                LIMIT ?
             )
-            """
+            """,
+            (PHOTO_CACHE_LIMIT,),
         )
 
 
@@ -1974,16 +2133,33 @@ def activate_promocode_for_user(user_id, raw_code):
 
         if ptype == "pro_days":
             c.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0) FROM users WHERE user_id = ?",
+                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '') FROM users WHERE user_id = ?",
                 (user_id,),
             )
             urow = c.fetchone()
             cur_tier = urow[0] if urow else 0
             cur_until = urow[1] if urow else 0
-            if cur_tier >= 2:
+            cur_source = (urow[2] or "").strip().lower() if urow else ""
+            if cur_tier == 2:
                 return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
 
-            base = max(now, cur_until) if cur_tier == 1 else now
+            had_active_paid = cur_tier in (1, 3) and cur_until > now and cur_source in ("pro7", "pro30", "pro180")
+            new_source = cur_source if had_active_paid else "promo"
+            base = max(now, cur_until) if cur_tier in (1, 3) else now
+            new_until = base + val * 86400
+            c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
+            c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+            c.execute(
+                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
+                (new_until, new_source, user_id),
+            )
+            urow = c.fetchone()
+            cur_tier = urow[0] if urow else 0
+            cur_until = urow[1] if urow else 0
+            if cur_tier == 2:
+                return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
+
+            base = max(now, cur_until) if cur_tier in (1, 3) else now
             new_until = base + val * 86400
             c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
             c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
@@ -2406,6 +2582,13 @@ def analyze_face_geometry(image_bytes, gender="m"):
     face_shape = _classify_face_shape(forehead_w, bizygomatic, jaw_w, face_h)
     jaw_to_cheek = round(jaw_w / bizygomatic, 3)
     upper_to_mid = round(max(1.0, glabella_y - hairline_y) / max(1.0, subnasale_y - glabella_y), 3)
+    prop_score = compute_geometry_biometric_score(
+        metrics,
+        symmetry_pct,
+        jaw_to_cheek=jaw_to_cheek,
+        upper_to_mid=upper_to_mid,
+        gender=gender,
+    )
 
     xs = [p[0] for p in lms_norm]
     ys = [p[1] for p in lms_norm]
@@ -2415,6 +2598,7 @@ def analyze_face_geometry(image_bytes, gender="m"):
         "source": "mediapipe",
         "points_count": len(lms_norm),
         "metrics": metrics,
+        "prop_score": prop_score,
         "symmetry_pct": round(symmetry_pct, 1),
         "symmetry_status": sym_status,
         "symmetry_tone": sym_tone,
@@ -2495,7 +2679,7 @@ def format_geometry_for_prompt(geom):
         return ""
     pts_cnt = geom.get("points_count") or 500
     lines = [
-        f"СПРАВОЧНЫЕ ЗАМЕРЫ ПО {pts_cnt} ТОЧКАМ С ПОЛНЫМ ОХВАТОМ ЛИЦА И 3D-ВЫРАВНИВАНИЕМ (MediaPipe — НЕ заменяют оценку 3D-костного рельефа):",
+        f"ОБЪЕКТИВНЫЕ ЗАМЕРЫ ПО {pts_cnt} ТОЧКАМ С ПОЛНЫМ ОХВАТОМ ЛИЦА И 3D-ВЫРАВНИВАНИЕМ (MediaPipe):",
     ]
     for m in geom["metrics"]:
         lines.append(f"- {m['name']} ({m['norm']}): {m['display']} [{m['status']}]")
@@ -2505,6 +2689,8 @@ def format_geometry_for_prompt(geom):
         lines.append(f"- Верхняя треть (лоб) к средней трети: {geom['upper_to_mid']:.3f}")
     lines.append(f"- Выровненная симметрия по всему лицу: {geom['symmetry_pct']:.1f}%")
     lines.append(f"- Форма лица: {geom['face_shape']}")
+    if geom.get("prop_score") is not None:
+        lines.append(f"- Объективный индекс 2D-пропорций по {pts_cnt} точкам: {geom['prop_score']:.1f}/8")
     if geom.get("pose"):
         p = geom["pose"]
         lines.append(
@@ -2512,9 +2698,10 @@ def format_geometry_for_prompt(geom):
             f"yaw {p['yaw']:+.1f}°, pitch {p['pitch']:+.1f}°, roll {p['roll']:+.1f}°"
         )
     lines.append(
-        "КРИТИЧНО: ровные 2D-пропорции и аккуратная кожа БЕЗ выраженного 3D-костного рельефа скул, глубокой посадки глаз и чёткого гониального угла — "
-        "это строго 3.8–4.8 (Мтн / Мхтн / Хмтн), НЕ ставь таким лицам 5.5+ (Лоу чад лайт / Лоу стейси лайт). "
-        "Оценки 5.5–7.7 выдавай только при реально сильной 3D-костной анатомии и высокой гармонии."
+        "ВАЖНОЕ ПРАВИЛО ОЦЕНКИ (В ОБЕ СТОРОНЫ): "
+        "1) НЕ завышай обычные лица: ровные 2D-цифры и чистая кожа БЕЗ реального 3D-рельефа скул, глубокой посадки глаз и чёткой челюсти — это 3.6–4.9, не 5.5+. "
+        "2) НЕ занижай сильную анатомию: если на фото реально выраженная 3D-костная структура (высокие острые скулы, глубокие hunter/модельные глаза, чёткий угол челюсти, сильная гармония), "
+        "ЧЕСТНО ставь 6.3–7.8, опираясь на анатомию и замеры 500 точек."
     )
     return "\n".join(lines)
 
@@ -3232,47 +3419,64 @@ def extract_final_score(text):
 
 
 def extract_verdict(text):
+    if not text:
+        return ""
     m = re.search(r"(?im)^Вердикт[:\s]+(.+)$", text)
     if not m:
         return ""
-    verdict = m.group(1).strip()
-    verdict = re.sub(r"https?://\S+|t\.me/\S+|@\w+", "", verdict, flags=re.IGNORECASE)
-    verdict = re.sub(r"[\r\n\t]+", " ", verdict)
-    verdict = re.sub(r"\s{2,}", " ", verdict).strip()
+    verdict = re.sub(r"\s+", " ", m.group(1)).strip().strip("«»\"'[]")
     return verdict[:170]
 
 
-def normalize_adult_scores(scores_text, gender="m"):
+def normalize_adult_scores(scores_text, gender="m", geom=None):
     g = normalize_gender(gender)
     cfg = get_gender_config(g)
     verdict = extract_verdict(scores_text)
     raw_params = extract_all_param_scores(scores_text, gender=g)
     if raw_params:
         params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
+
+        # Привязываем «Пропорции» к реальному 500-точечному замеру на чистом анфасе (без сильного поворота)
+        if geom and geom.get("source") == "mediapipe" and geom.get("prop_score") is not None:
+            pose = geom.get("pose") or {}
+            if abs(float(pose.get("yaw", 0.0))) <= 12.0 and abs(float(pose.get("pitch", 0.0))) <= 12.0:
+                geo_p = float(geom["prop_score"])
+                if "Пропорции" in params:
+                    params["Пропорции"] = round(
+                        max(1.0, min(8.0, params["Пропорции"] * 0.65 + geo_p * 0.35)),
+                        1,
+                    )
+
         ordered = [(label, params[label]) for label, _ in cfg["param_rules"] if label in params]
         weights = cfg["param_weights"]
         weighted_sum = sum(val * weights.get(label, 0.05) for label, val in ordered)
         total_weight = sum(weights.get(label, 0.05) for label, _ in ordered)
         final_score = round(weighted_sum / total_weight, 1) if total_weight > 0 else 3.8
 
-        # Строгий ограничитель по костной базе: без реально сильных глаз, скул, подбородка
-        # и пропорций лицо «чуть выше среднего» не может улететь в Лоу чад лайт / Лоу стейси лайт (5.5+).
+        # Двусторонний баланс по костной базе (глаза, скулы, подбородок, пропорции):
+        # 1) Не даём коже/причёске раздуть слабую или обычную костную базу до модельного тира.
+        # 2) Не даём второстепенным мелочам (щетина/круги) просадить реально элитную 3D-анатомию (6.3+).
         core_vals = [params[k] for k in cfg["core_bone_keys"] if k in params]
         if core_vals:
             core_avg = sum(core_vals) / len(core_vals)
-            final_score = min(final_score, round(core_avg + 0.25, 1))
-            weak_core_45 = sum(1 for v in core_vals if v <= 4.5)
-            weak_core_48 = sum(1 for v in core_vals if v <= 4.8)
-            if core_avg < 5.35:
-                final_score = min(final_score, 5.4)
-            if weak_core_45 >= 2:
-                final_score = min(final_score, 4.8)
-            elif weak_core_48 >= 2:
-                final_score = min(final_score, 5.1)
+            final_score = min(final_score, round(core_avg + 0.35, 1))
+            weak_core_44 = sum(1 for v in core_vals if v <= 4.4)
+            weak_core_47 = sum(1 for v in core_vals if v <= 4.7)
+            if core_avg < 5.15:
+                final_score = min(final_score, 5.3)
+            if weak_core_44 >= 2:
+                final_score = min(final_score, 4.7)
+            elif weak_core_47 >= 2:
+                final_score = min(final_score, 5.0)
+
+            harmony_val = params.get("Гармония", core_avg)
+            if core_avg >= 6.3 and harmony_val >= 6.3:
+                elite_floor = round((core_avg * 0.65 + harmony_val * 0.35) - 0.15, 1)
+                final_score = max(final_score, elite_floor)
 
         harmony_val = params.get("Гармония")
         if harmony_val is not None:
-            final_score = min(final_score, round(harmony_val + 0.35, 1))
+            final_score = min(final_score, round(harmony_val + 0.4, 1))
 
         final_score = max(1.0, min(8.0, round(final_score, 1)))
         category = category_by_score(final_score, gender=g)
@@ -3426,7 +3630,7 @@ def call_gemini_api(api_key, model_name, image_bytes, prompt):
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {
-            "temperature": 0.2 if image_bytes is not None else 0.35,
+            "temperature": 0.0 if image_bytes is not None else 0.35,
         },
         "safetySettings": [
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
@@ -3827,12 +4031,13 @@ def setup_bot_commands():
     default_commands = [
         BotCommand("start", "Главное меню"),
         BotCommand("buy", "Тарифы и сканы"),
-        BotCommand("ref", "Пригласить друга (+1 скан)"),
+        BotCommand("ref", "Пригласить друзей (PRO)"),
         BotCommand("scale", "Шкала PSL 1.0–8.0"),
         BotCommand("paysupport", "Поддержка"),
     ]
     admin_commands = default_commands + [
         BotCommand("admin", "Шпаргалка по админке"),
+        BotCommand("pro", "Список PRO по источникам"),
         BotCommand("model", "Сменить модель Gemini"),
         BotCommand("backup", "Скачать бэкап БД"),
         BotCommand("restore", "Восстановить БД из файла"),
@@ -3850,13 +4055,17 @@ def format_user_status_short(user_id):
     if is_admin(user_id):
         return "👑 <b>Администратор</b> • без лимитов"
     extra_str = f" (+{free_limit} доп.)" if free_limit > 0 else ""
-    if pro_tier >= 2:
+    if pro_tier == 2:
         left = get_pro_remaining_today(user_id, pro_tier)
         return f"💎 <b>PRO Навсегда</b> • сегодня {left}/{PRO_LIFE_DAILY_LIMIT}{extra_str}"
     if pro_tier == 1:
         left = get_pro_remaining_today(user_id, pro_tier)
         until_str = format_date_from_ts(pro_until) if pro_until > 0 else "—"
         return f"👑 <b>PRO до {until_str}</b> • сегодня {left}/{PRO30_DAILY_LIMIT}{extra_str}"
+    if pro_tier == 3:
+        left = get_pro_remaining_today(user_id, pro_tier)
+        until_str = format_date_from_ts(pro_until) if pro_until > 0 else "—"
+        return f"✨ <b>PRO Неделя до {until_str}</b> • сегодня {left}/{PRO7_DAILY_LIMIT}{extra_str}"
     return f"⚡ <b>Базовый</b> • доступно сканов: <b>{free_limit}</b>"
 
 
@@ -4102,6 +4311,11 @@ def build_buy_menu_view(user_id=None):
 
         if plan_id == "pack15":
             lines.append(f"• <b>{html.escape(plan['title'])}</b> — {price_txt} <i>(выгоднее)</i>")
+        elif plan_id == "pro7":
+            lines.append(
+                f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
+                f"  <i>{PRO7_DAILY_LIMIT} сканов/день + профиль + план роста + повышенный приоритет</i>"
+            )
         elif plan_id == "pro30":
             lines.append(
                 f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
@@ -4210,10 +4424,16 @@ def build_ref_view(user_id):
     else:
         progress_txt = "\n🏆 <b>Все ступени реферальной лестницы пройдены!</b>"
 
+    first_req, first_days = REF_MILESTONES[0]
+    bonus_line = (
+        f"За каждого нового пользователя по твоей ссылке начисляется <b>+{REFERRAL_BONUS} бесплатный скан</b>."
+        if REFERRAL_BONUS > 0
+        else f"Приглашай новых пользователей по своей ссылке и открывай бесплатный <b>PRO-доступ</b> (от {first_req} друзей = PRO на {first_days} дн.)."
+    )
+
     text = (
-        "<b>🤝 Пригласить друга</b>\n\n"
-        f"<blockquote>За каждого нового пользователя по твоей ссылке начисляется "
-        f"<b>+{REFERRAL_BONUS} бесплатный скан</b>.\n"
+        "<b>🤝 Пригласить друзей</b>\n\n"
+        f"<blockquote>{bonus_line}\n"
         f"Приглашено друзей: <b>{ref_count}</b>{progress_txt}</blockquote>\n\n"
         "<b>🏆 Реферальная лестница:</b>\n"
         + "\n".join(ladder_lines)
@@ -4297,10 +4517,18 @@ def cmd_start(message):
     rewarded_referrer, milestone_msg = register_user_if_new(message.from_user, referrer_id=referrer_id)
     if rewarded_referrer:
         try:
-            ref_notice = (
-                f"🎉 По твоей ссылке присоединился новый пользователь!\n"
-                f"Начислен бонус: <b>+{REFERRAL_BONUS} бесплатный скан</b>."
-            )
+            if REFERRAL_BONUS > 0:
+                ref_notice = (
+                    f"🎉 По твоей ссылке присоединился новый пользователь!\n"
+                    f"Начислен бонус: <b>+{REFERRAL_BONUS} бесплатный скан</b>."
+                )
+            else:
+                _, _, ref_cnt, _, _, _, _, _ = get_user_profile_stats(rewarded_referrer)
+                first_req, first_days = REF_MILESTONES[0]
+                ref_notice = (
+                    f"🎉 По твоей ссылке присоединился новый пользователь!\n"
+                    f"Приглашено друзей: <b>{ref_cnt}</b> (PRO на {first_days} дн. за {first_req} друзей — см. /ref)."
+                )
             if milestone_msg:
                 ref_notice += f"\n\n{milestone_msg}"
             bot.send_message(rewarded_referrer, ref_notice, parse_mode="HTML")
@@ -4381,12 +4609,13 @@ def get_admin_help_text():
         "• <code>. забрать у всех 1</code> / <code>все</code> — списать N (или все) сканы у всех\n"
         "• <code>. забрать стартовый</code> — забрать 1 неиспользованный старт-скан у новичков\n"
         "• <code>. выдать сканы @user 10</code> / <code>. забрать сканы @user 5</code>\n"
-        "• <code>. выдать премиум @user 30</code> / <code>180</code> / <code>навсегда</code>\n"
+        "• <code>. выдать премиум @user 7</code> / <code>30</code> / <code>180</code> / <code>навсегда</code>\n"
         "• <code>. забрать премиум @user</code> — снять PRO\n"
         "• <code>. модель</code> — меню смены модели Gemini (или <code>. модель имя</code>)\n"
-        "• <code>. стата</code> — сводка по боту (+ сканы, CryptoBot и путь БД)\n"
+        "• <code>. стата</code> — сводка по боту (+ разбивка PRO по источникам)\n"
+        "• <code>. про [фильтр]</code> (или <code>/pro</code>) — кто с PRO (друзья / неделя / месяц / 6мес / навсегда / купленные / промо / админ)\n"
         "• <code>. юзеры [15]</code> — последние пользователи и их активность\n"
-        "• <code>. инфо @user</code> — досье по юзеру\n"
+        "• <code>. инфо @user</code> — досье по юзеру (вкл. источник PRO)\n"
         "• <code>. рассылка</code> — рассылка с предпросмотром\n"
         "• <code>. бан @user</code> / <code>. разбан @user</code>\n"
         "• <code>. очистить кэш</code> — сбросить кэш фото\n"
@@ -4426,10 +4655,21 @@ def get_bot_stats_text():
         total = c.fetchone()[0]
         c.execute("SELECT COUNT(*) FROM users WHERE date(created_at, 'localtime') = ?", (today,))
         new_today = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) = 1 AND pro_until > ?", (now,))
-        pro30_cnt = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) >= 2")
+        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) IN (1, 3) AND pro_until > ?", (now,))
+        pro_timed_cnt = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) = 2")
         pro_life_cnt = c.fetchone()[0]
+        c.execute(
+            """
+            SELECT LOWER(COALESCE(pro_source, '')), COALESCE(pro_tier, 0), COUNT(*)
+            FROM users
+            WHERE COALESCE(pro_tier, 0) = 2
+               OR (COALESCE(pro_tier, 0) IN (1, 3) AND COALESCE(pro_until, 0) > ?)
+            GROUP BY LOWER(COALESCE(pro_source, '')), COALESCE(pro_tier, 0)
+            """,
+            (now,),
+        )
+        pro_src_rows = c.fetchall()
         c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 1")
         banned_cnt = c.fetchone()[0]
         c.execute("SELECT COALESCE(SUM(scans_count), 0), COALESCE(SUM(referrals_count), 0) FROM users")
@@ -4456,6 +4696,19 @@ def get_bot_stats_text():
         )
         active_promos = c.fetchone()[0]
 
+    src_counts = {
+        "pro7": 0,
+        "pro30": 0,
+        "pro180": 0,
+        "pro_life": 0,
+        "ref": 0,
+        "promo": 0,
+        "admin": 0,
+    }
+    for src, _, cnt in pro_src_rows:
+        key = src if src in src_counts else "admin"
+        src_counts[key] += cnt
+
     mp_status = "✅ активен" if is_mediapipe_available() else "⚠️ визуальный режим"
     cb_status = (
         ("✅ тестнет" if CRYPTOBOT_TESTNET else "✅ активен")
@@ -4467,11 +4720,14 @@ def get_bot_stats_text():
         "<b>📊 Статистика ADONIS PSL</b>\n\n"
         "<blockquote>"
         f"Пользователей: <b>{total}</b> (новых сегодня: <b>+{new_today}</b>)\n"
-        f"PRO (срочный): <b>{pro30_cnt}</b> | PRO Навсегда: <b>{pro_life_cnt}</b> | Бан: <b>{banned_cnt}</b>\n"
+        f"PRO (срочный): <b>{pro_timed_cnt}</b> | PRO Навсегда: <b>{pro_life_cnt}</b> | Бан: <b>{banned_cnt}</b>\n"
+        f"PRO источники: 💳 нед. <b>{src_counts['pro7']}</b> / мес. <b>{src_counts['pro30']}</b> / "
+        f"6м <b>{src_counts['pro180']}</b> / ∞ <b>{src_counts['pro_life']}</b> | "
+        f"🤝 друзья <b>{src_counts['ref']}</b> | 🎁 промо <b>{src_counts['promo']}</b> | 👑 адм. <b>{src_counts['admin']}</b>\n"
         f"Всего сканов: <b>{total_scans}</b> (сегодня: <b>+{scans_today}</b>) | Рефералов: <b>{total_refs}</b>\n"
         f"Stars: <b>{stars_cnt}</b> ({stars_sum} ⭐) | CryptoBot: <b>{crypto_cnt}</b> ({crypto_sum} ₽)\n"
         f"Архив карт: <b>{legacy_card_cnt}</b> | CryptoBot: <b>{cb_status}</b>\n"
-        f"Очередь: <b>{_scan_queue.qsize()}</b> | Кэш фото: <b>{cached}</b> | Промо: <b>{active_promos}</b>\n"
+        f"Очередь: <b>{_scan_queue.qsize()}</b> | Кэш фото: <b>{cached}/{PHOTO_CACHE_LIMIT}</b> | Промо: <b>{active_promos}</b>\n"
         f"Модели: <code>{html.escape(models_str)}</code>\n"
         f"MediaPipe 500 точек: <b>{mp_status}</b>\n"
         f"БД: <code>{html.escape(DB_PATH)}</code>"
@@ -4483,14 +4739,19 @@ def build_user_dossier_text(target_id):
     free_limit, pro_tier, pro_until, is_adult = get_user_access(target_id)
     scans_cnt, best_score, ref_count, uname, fname, banned, last_score, prev_score = get_user_profile_stats(target_id)
     g_label = get_gender_config(get_user_gender(target_id))["label_short"]
+    pro_source = get_user_pro_source(target_id) if pro_tier > 0 else ""
 
     extra_str = f" + {free_limit} доп." if free_limit > 0 else ""
-    if pro_tier >= 2:
+    if pro_tier == 2:
         tier_str = f"💎 PRO Навсегда (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO_LIFE_DAILY_LIMIT}{extra_str})"
     elif pro_tier == 1:
         tier_str = f"👑 PRO до {format_date_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO30_DAILY_LIMIT}{extra_str})"
+    elif pro_tier == 3:
+        tier_str = f"✨ PRO Неделя до {format_date_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO7_DAILY_LIMIT}{extra_str})"
     else:
         tier_str = f"⚡ Базовый (сканов: {free_limit})"
+
+    source_line = f"\nИсточник PRO: <b>{format_pro_source(pro_source, pro_tier)}</b>" if pro_tier > 0 else ""
 
     uname_str = f"@{uname}" if uname else "нет"
     ban_str = "⛔ Забанен" if banned else "✅ Активен"
@@ -4507,10 +4768,148 @@ def build_user_dossier_text(target_id):
         f"Username: {html.escape(uname_str)}\n"
         f"Имя: {html.escape(fname or '—')}\n"
         f"Статус: {ban_str} | 18+: {'да' if is_adult else 'нет'} | Шкала: {g_label}\n"
-        f"Тариф: {tier_str}\n"
+        f"Тариф: {tier_str}{source_line}\n"
         f"Сканов всего: <b>{scans_cnt}</b> | Лучший: <b>{best_str}</b> | Последний: <b>{last_str}</b>\n"
         f"Рефералов: <b>{ref_count}</b>"
         "</blockquote>"
+    )
+
+
+_PRO_SHORT_TAG = {
+    "pro7": "нед.",
+    "pro30": "мес.",
+    "pro180": "6м",
+    "pro_life": "∞купл.",
+    "ref": "друзья",
+    "promo": "промо",
+    "admin": "адм.",
+}
+
+
+def build_pro_list_text(filter_arg=""):
+    now = int(time.time())
+    flt = (filter_arg or "").strip().lower()
+
+    filter_map = {
+        "": (None, "Все активные PRO"),
+        "все": (None, "Все активные PRO"),
+        "all": (None, "Все активные PRO"),
+        "друзья": ({"ref"}, "PRO за приглашение друзей"),
+        "реф": ({"ref"}, "PRO за приглашение друзей"),
+        "реферал": ({"ref"}, "PRO за приглашение друзей"),
+        "ref": ({"ref"}, "PRO за приглашение друзей"),
+        "неделя": ({"pro7"}, "Куплен PRO на неделю"),
+        "нед": ({"pro7"}, "Куплен PRO на неделю"),
+        "7": ({"pro7"}, "Куплен PRO на неделю"),
+        "pro7": ({"pro7"}, "Куплен PRO на неделю"),
+        "месяц": ({"pro30"}, "Куплен PRO на месяц"),
+        "мес": ({"pro30"}, "Куплен PRO на месяц"),
+        "30": ({"pro30"}, "Куплен PRO на месяц"),
+        "pro30": ({"pro30"}, "Куплен PRO на месяц"),
+        "6мес": ({"pro180"}, "Куплен PRO на 6 месяцев"),
+        "полгода": ({"pro180"}, "Куплен PRO на 6 месяцев"),
+        "180": ({"pro180"}, "Куплен PRO на 6 месяцев"),
+        "pro180": ({"pro180"}, "Куплен PRO на 6 месяцев"),
+        "навсегда": ({"pro_life"}, "Куплен PRO Навсегда"),
+        "life": ({"pro_life"}, "Куплен PRO Навсегда"),
+        "pro_life": ({"pro_life"}, "Куплен PRO Навсегда"),
+        "купленные": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
+        "куплено": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
+        "платные": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
+        "paid": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
+        "промо": ({"promo"}, "PRO по промокоду"),
+        "promo": ({"promo"}, "PRO по промокоду"),
+        "админ": ({"admin"}, "PRO выдан админом"),
+        "admin": ({"admin"}, "PRO выдан админом"),
+    }
+    if flt not in filter_map:
+        return (
+            "⚠️ Неизвестный фильтр.\n"
+            "Доступно: <code>. про</code>, <code>. про друзья</code>, <code>. про неделя</code>, "
+            "<code>. про месяц</code>, <code>. про 6мес</code>, <code>. про навсегда</code>, "
+            "<code>. про купленные</code>, <code>. про промо</code>, <code>. про админ</code>"
+        )
+
+    allowed_sources, title_label = filter_map[flt]
+
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT user_id, COALESCE(username, ''), COALESCE(first_name, ''),
+                   COALESCE(pro_tier, 0), COALESCE(pro_until, 0),
+                   LOWER(COALESCE(pro_source, '')), COALESCE(referrals_count, 0)
+            FROM users
+            WHERE COALESCE(pro_tier, 0) = 2
+               OR (COALESCE(pro_tier, 0) IN (1, 3) AND COALESCE(pro_until, 0) > ?)
+            ORDER BY
+                CASE LOWER(COALESCE(pro_source, ''))
+                    WHEN 'pro_life' THEN 1
+                    WHEN 'pro180' THEN 2
+                    WHEN 'pro30' THEN 3
+                    WHEN 'pro7' THEN 4
+                    WHEN 'ref' THEN 5
+                    WHEN 'promo' THEN 6
+                    ELSE 7
+                END,
+                pro_until DESC,
+                user_id DESC
+            """,
+            (now,),
+        )
+        rows = c.fetchall()
+
+    counts = {
+        "pro7": 0,
+        "pro30": 0,
+        "pro180": 0,
+        "pro_life": 0,
+        "ref": 0,
+        "promo": 0,
+        "admin": 0,
+    }
+    filtered = []
+    for uid, uname, fname, ptier, puntil, raw_src, rcnt in rows:
+        src = raw_src if raw_src in counts else "admin"
+        counts[src] += 1
+        if allowed_sources is None or src in allowed_sources:
+            filtered.append((uid, uname, fname, ptier, puntil, src, rcnt))
+
+    paid_total = counts["pro7"] + counts["pro30"] + counts["pro180"] + counts["pro_life"]
+    summary = (
+        f"Всего активных PRO: <b>{len(rows)}</b>\n"
+        f"💳 Куплено (<b>{paid_total}</b>): нед. <b>{counts['pro7']}</b> | мес. <b>{counts['pro30']}</b> | "
+        f"6 мес. <b>{counts['pro180']}</b> | ∞ <b>{counts['pro_life']}</b>\n"
+        f"🤝 За друзей: <b>{counts['ref']}</b> | 🎁 Промо: <b>{counts['promo']}</b> | 👑 Админ: <b>{counts['admin']}</b>"
+    )
+
+    if not filtered:
+        return (
+            f"<b>👑 {html.escape(title_label)} (0)</b>\n\n"
+            f"<blockquote>{summary}</blockquote>\n\n"
+            "По выбранному фильтру пользователей пока нет."
+        )
+
+    max_show = 40
+    lines = []
+    for uid, uname, fname, ptier, puntil, src, rcnt in filtered[:max_show]:
+        tag = f"@{uname}" if uname else (fname or str(uid))
+        until_str = "навсегда" if ptier == 2 else f"до {format_date_from_ts(puntil)}"
+        ref_part = f", реф: {rcnt}" if src == "ref" else ""
+        lines.append(
+            f"• <code>{uid}</code> ({html.escape(tag[:20])}) — "
+            f"<b>{format_pro_source(src, ptier)}</b> ({until_str}{ref_part})"
+        )
+    if len(filtered) > max_show:
+        lines.append(f"<i>… и ещё {len(filtered) - max_show} (уточни фильтр: . про месяц / . про друзья)</i>")
+
+    return (
+        f"<b>👑 {html.escape(title_label)} ({len(filtered)})</b>\n\n"
+        f"<blockquote>{summary}</blockquote>\n\n"
+        + "\n".join(lines)
+        + "\n\n<i>Фильтры: <code>. про друзья</code> | <code>. про неделя</code> | <code>. про месяц</code> | "
+        "<code>. про 6мес</code> | <code>. про навсегда</code> | <code>. про купленные</code> | "
+        "<code>. про промо</code> | <code>. про админ</code></i>"
     )
 
 
@@ -4598,13 +4997,13 @@ def cmd_stats_slash(message):
         bot.reply_to(message, get_bot_stats_text(), parse_mode="HTML")
 
 
-@bot.message_handler(commands=["clear_cache"])
-def cmd_clear_cache_slash(message):
+@bot.message_handler(commands=["pro"])
+def cmd_pro_slash(message):
     if not is_admin(message.from_user.id):
         return
-    with db_conn() as conn:
-        conn.cursor().execute("DELETE FROM photo_cache")
-    bot.reply_to(message, "✅ Кэш фото очищен.")
+    parts = (message.text or "").split(maxsplit=1)
+    flt = parts[1].strip() if len(parts) > 1 else ""
+    bot.reply_to(message, build_pro_list_text(flt), parse_mode="HTML")
 
 
 @bot.message_handler(
@@ -4647,12 +5046,14 @@ def handle_admin_dot_commands(message):
     m_users = re.match(r"^(?:юзеры|пользователи|users)(?:\s+(\d+))?$", body, flags=re.IGNORECASE)
     if m_users:
         lim = max(1, min(30, int(m_users.group(1)))) if m_users.group(1) else 15
+        now = int(time.time())
         with db_conn() as conn:
             c = conn.cursor()
             c.execute(
                 """
                 SELECT user_id, COALESCE(username, ''), COALESCE(first_name, ''),
                        COALESCE(free_limit, 0), COALESCE(pro_tier, 0),
+                       COALESCE(pro_until, 0), LOWER(COALESCE(pro_source, '')),
                        COALESCE(scans_count, 0), COALESCE(best_score, 0.0)
                 FROM users
                 ORDER BY created_at DESC, user_id DESC
@@ -4665,9 +5066,36 @@ def handle_admin_dot_commands(message):
             bot.reply_to(message, "Пользователей пока нет.")
             return
         lines = []
+        for uid, uname, fname, flim, ptier, puntil, psrc, scnt, bscore in rows:
+            tag = f"@{uname}" if uname else (fname or str(uid))
+            is_active_pro = ptier == 2 or (ptier in (1, 3) and puntil > now)
+            if is_active_pro:
+                tier_icon = "💎" if ptier == 2 else ("👑" if ptier == 1 else "✨")
+                src_badge = f"[{_PRO_SHORT_TAG.get(psrc, 'PRO')}] "
+            else:
+                tier_icon = "⚡"
+                src_badge = ""
+            score_part = f" | max {bscore:.1f}" if bscore > 0 else ""
+            lines.append(
+                f"{tier_icon} {src_badge}<code>{uid}</code> ({html.escape(tag[:20])}) — "
+                f"баланс: <b>{flim}</b> | сканов: <b>{scnt}</b>{score_part}"
+            )
+        bot.reply_to(
+            message,
+            f"<b>👥 Последние {len(rows)} пользователей</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>",
+            parse_mode="HTML",
+        )
+        return
+
+    m_pro_list = re.match(r"^(?:про|премиумы|pro)(?:\s+(\S+))?$", body, flags=re.IGNORECASE)
+    if m_pro_list:
+        flt = (m_pro_list.group(1) or "").strip()
+        bot.reply_to(message, build_pro_list_text(flt), parse_mode="HTML")
+        return
+        lines = []
         for uid, uname, fname, flim, ptier, scnt, bscore in rows:
             tag = f"@{uname}" if uname else (fname or str(uid))
-            tier_icon = "💎" if ptier >= 2 else ("👑" if ptier == 1 else "⚡")
+            tier_icon = "💎" if ptier == 2 else ("👑" if ptier == 1 else ("✨" if ptier == 3 else "⚡"))
             score_part = f" | max {bscore:.1f}" if bscore > 0 else ""
             lines.append(
                 f"{tier_icon} <code>{uid}</code> ({html.escape(tag[:20])}) — "
@@ -4943,7 +5371,7 @@ def handle_admin_dot_commands(message):
         if dur_raw in ("навсегда", "0", "life", "forever"):
             with db_conn() as conn:
                 conn.cursor().execute(
-                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0 WHERE user_id = ?",
+                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'admin' WHERE user_id = ?",
                     (target_id,),
                 )
             bot.reply_to(message, f"✅ Выдан <b>PRO Навсегда</b> для <code>{target_id}</code>.", parse_mode="HTML")
@@ -4962,13 +5390,14 @@ def handle_admin_dot_commands(message):
         with db_conn() as conn:
             c = conn.cursor()
             c.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0) FROM users WHERE user_id = ?",
+                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), LOWER(COALESCE(pro_source, '')) FROM users WHERE user_id = ?",
                 (target_id,),
             )
             row = c.fetchone()
             cur_tier = row[0] if row else 0
             cur_until = row[1] if row else 0
-            if cur_tier >= 2:
+            cur_source = row[2] if row else ""
+            if cur_tier == 2:
                 bot.reply_to(
                     message,
                     f"ℹ️ У <code>{target_id}</code> уже активен <b>PRO Навсегда</b>. "
@@ -4976,11 +5405,14 @@ def handle_admin_dot_commands(message):
                     parse_mode="HTML",
                 )
                 return
-            base = max(now, cur_until) if cur_tier == 1 else now
+            base = max(now, cur_until) if cur_tier in (1, 3) else now
             until_ts = base + days * 86400
+            new_tier = 3 if (days == PRO7_DAYS and cur_tier != 1) else 1
+            keep_paid = cur_tier in (1, 3) and cur_until > now and cur_source in ("pro7", "pro30", "pro180")
+            new_source = cur_source if keep_paid else "admin"
             c.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ? WHERE user_id = ?",
-                (until_ts, target_id),
+                "UPDATE users SET is_premium = 1, pro_tier = ?, pro_until = ?, pro_source = ? WHERE user_id = ?",
+                (new_tier, until_ts, new_source, target_id),
             )
         bot.reply_to(
             message,
@@ -5006,7 +5438,7 @@ def handle_admin_dot_commands(message):
         ensure_user(target_id)
         with db_conn() as conn:
             conn.cursor().execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '' WHERE user_id = ?",
                 (target_id,),
             )
         bot.reply_to(message, f"❌ PRO снят у <code>{target_id}</code>.", parse_mode="HTML")
@@ -5443,6 +5875,12 @@ def _send_no_scans_prompt(chat_id, user_id=None, needed=1):
         and is_channel_bonus_enabled()
         and not is_channel_bonus_claimed(user_id)
     )
+    first_req, first_days = REF_MILESTONES[0]
+    ref_btn_text = (
+        f"🤝 Пригласить друга (+{REFERRAL_BONUS} скан)"
+        if REFERRAL_BONUS > 0
+        else f"🤝 PRO на {first_days} дн. за {first_req} друзей"
+    )
     markup = InlineKeyboardMarkup(row_width=1)
     if has_sub_bonus:
         markup.add(
@@ -5451,21 +5889,28 @@ def _send_no_scans_prompt(chat_id, user_id=None, needed=1):
                 callback_data="channel_bonus",
             )
         )
-    markup.add(InlineKeyboardButton(f"🤝 Пригласить друга (+{REFERRAL_BONUS} скан)", callback_data="get_ref"))
+    markup.add(InlineKeyboardButton(ref_btn_text, callback_data="get_ref"))
     markup.add(InlineKeyboardButton("💎 Купить сканы / PRO", callback_data="buy_menu"))
     markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu"))
 
     need_note = f"Для баттла 1 на 1 нужно минимум <b>{needed} скана</b>." if needed > 1 else "На балансе нет доступных сканов."
+    ref_hint = (
+        f"пригласи друга (+{REFERRAL_BONUS} скан)"
+        if REFERRAL_BONUS > 0
+        else f"пригласи {first_req} друзей и получи PRO на {first_days} дн."
+    )
     if has_sub_bonus:
         msg = (
             f"❌ <b>{need_note}</b>\n\n"
             f"Подпишись на наш канал (+{CHANNEL_SUB_BONUS} бесплатный скан), "
-            f"пригласи друга (+{REFERRAL_BONUS} скан) или выбери тариф:"
+            f"{ref_hint} или выбери тариф:"
         )
     else:
         msg = (
             f"❌ <b>{need_note}</b>\n\n"
-            f"Пригласи друга по ссылке (+{REFERRAL_BONUS} скан) или выбери тариф:"
+            f"Пригласи {first_req} друзей для бесплатного PRO (/ref) или выбери тариф:"
+            if REFERRAL_BONUS <= 0
+            else f"❌ <b>{need_note}</b>\n\nПригласи друга по ссылке (+{REFERRAL_BONUS} скан) или выбери тариф:"
         )
     bot.send_message(chat_id, msg, parse_mode="HTML", reply_markup=markup)
 
@@ -5518,7 +5963,7 @@ def _analyze_front_for_battle(processed_bytes, gender, source_file_id="", fighte
     verdict = extract_verdict(scores_part)
     if geom is None:
         geom = extract_visual_geometry(scores_part, gender=g)
-    scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g)
+    scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g, geom=geom)
     if not scores_text or not params_dict:
         return (
             None,
@@ -5794,7 +6239,7 @@ def process_adult_photo(message, status_msg=None, gender="m"):
         verdict = extract_verdict(scores_part)
         if geom is None:
             geom = extract_visual_geometry(scores_part, gender=g)
-        scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g)
+        scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g, geom=geom)
 
         if not scores_text:
             refund_if_needed()
@@ -5821,7 +6266,7 @@ def process_adult_photo(message, status_msg=None, gender="m"):
         if consumed_mode == "free":
             rem_limit, _, _, _ = get_user_access(user_id)
             limit_info = (
-                "\n<i>Сканы закончились — пригласи друга (/ref) или пополни баланс (/buy).</i>"
+                "\n<i>Сканы закончились — получи PRO за друзей (/ref) или пополни баланс (/buy).</i>"
                 if rem_limit == 0
                 else f"\n<i>Осталось сканов: {rem_limit}</i>"
             )
@@ -6075,14 +6520,17 @@ def _enqueue_battle(user_id, msg1, msg2, gender):
             bot.send_message(chat_id, "⏳ Очередь переполнена. Попробуй запустить баттл через минуту.")
             return
 
-        if is_admin(user_id) or pro_tier >= 2:
+        if is_admin(user_id) or pro_tier == 2:
             priority = 0
             status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (топ-приоритет)..."
         elif pro_tier == 1:
             priority = 1
             status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (PRO-приоритет)..."
-        else:
+        elif pro_tier == 3:
             priority = 2
+            status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (повышенный приоритет)..."
+        else:
+            priority = 3
             status_text = (
                 "⏳ Баттл добавлен в очередь..."
                 if _scan_queue.qsize() >= SCAN_WORKERS
@@ -6263,7 +6711,7 @@ def handle_photo(message):
         scan_gender = profile_gender if is_profile_mode else get_user_gender(user_id)
         front_label = "Сканю пропорции по 500 точкам" if is_mediapipe_available() else "Сканю пропорции лица"
 
-        if is_admin(user_id) or pro_tier >= 2:
+        if is_admin(user_id) or pro_tier == 2:
             priority = 0
             status_text = (
                 "📐 Анализирую боковой профиль (топ-приоритет)..."
@@ -6277,8 +6725,15 @@ def handle_photo(message):
                 if is_profile_mode
                 else f"⚡ {front_label} (PRO-приоритет)..."
             )
-        else:
+        elif pro_tier == 3:
             priority = 2
+            status_text = (
+                "📐 Анализирую боковой профиль (повышенный приоритет)..."
+                if is_profile_mode
+                else f"⚡ {front_label} (повышенный приоритет)..."
+            )
+        else:
+            priority = 3
             status_text = "⏳ Фото добавлено в очередь..." if _scan_queue.qsize() >= SCAN_WORKERS else f"⚡ {front_label}..."
 
         status_msg = send_status_safe(message, status_text)
@@ -6292,9 +6747,9 @@ def handle_photo(message):
 
 
 def check_plan_allowed(user_id, plan):
-    if plan["type"] in ("pro30", "pro_life"):
+    if plan["type"] in ("pro7", "pro30", "pro_life"):
         _, pro_tier, _, _ = get_user_access(user_id)
-        if pro_tier >= 2:
+        if pro_tier == 2:
             return False, "У тебя уже активен PRO Навсегда!"
     return True, None
 
@@ -6641,7 +7096,7 @@ def callback_handler(call):
                 "• Контур и чёткость нижней челюсти\n"
                 "• Шейно-подбородочный переход\n"
                 "• Профиль носа и общая гармония</blockquote>\n\n"
-                "Открывается на тарифах <b>PRO 30 дней</b>, <b>PRO 6 месяцев</b> и <b>PRO Навсегда</b>."
+                "Открывается на тарифах <b>PRO на неделю</b>, <b>PRO 30 дней</b>, <b>PRO 6 месяцев</b> и <b>PRO Навсегда</b>."
             )
             edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
             return
@@ -7109,7 +7564,7 @@ def callback_handler(call):
                 "• Топ-3 зоны роста с максимальным эффектом\n"
                 "• Подбор стрижки/причёски строго под твою форму лица\n"
                 "• Чек-лист по коже, бровям, отёчности и уходу на 30 дней</blockquote>\n\n"
-                "Открывается на тарифах <b>PRO</b> или бесплатно за 3 приглашённых друзей.",
+                f"Открывается на тарифах <b>PRO</b> или бесплатно за {REF_MILESTONES[0][0]} приглашённых друзей.",
                 parse_mode="HTML",
                 reply_markup=markup,
             )
