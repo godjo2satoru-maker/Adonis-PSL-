@@ -642,6 +642,7 @@ def init_db():
                 is_banned INTEGER DEFAULT 0,
                 referred_by INTEGER DEFAULT NULL,
                 referrals_count INTEGER DEFAULT 0,
+                ref_credited INTEGER DEFAULT 0,
                 daily_used INTEGER DEFAULT 0,
                 daily_reset_date TEXT DEFAULT '',
                 scans_count INTEGER DEFAULT 0,
@@ -914,6 +915,7 @@ def ensure_user_columns():
         cursor = conn.cursor()
         cursor.execute("PRAGMA table_info(users)")
         existing = {row[1] for row in cursor.fetchall()}
+        adding_ref_credited = "ref_credited" not in existing
 
         migrations = [
             ("username", "TEXT DEFAULT ''"),
@@ -922,6 +924,7 @@ def ensure_user_columns():
             ("is_banned", "INTEGER DEFAULT 0"),
             ("referred_by", "INTEGER DEFAULT NULL"),
             ("referrals_count", "INTEGER DEFAULT 0"),
+            ("ref_credited", "INTEGER DEFAULT 0"),
             ("daily_used", "INTEGER DEFAULT 0"),
             ("daily_reset_date", "TEXT DEFAULT ''"),
             ("pro_tier", "INTEGER DEFAULT 0"),
@@ -939,6 +942,12 @@ def ensure_user_columns():
         for col, col_def in migrations:
             if col not in existing:
                 cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_def}")
+
+        # Старые рефералы (до перехода на зачёт после 1-го скана) уже были засчитаны на /start
+        if adding_ref_credited:
+            cursor.execute(
+                "UPDATE users SET ref_credited = 1 WHERE referred_by IS NOT NULL"
+            )
 
         cursor.execute(
             """
@@ -1073,9 +1082,9 @@ def ensure_user(user_id, username="", first_name=""):
             """
             INSERT OR IGNORE INTO users (
                 user_id, username, first_name, free_limit, is_premium,
-                pro_tier, pro_until, is_adult, is_banned, referrals_count, gender
+                pro_tier, pro_until, is_adult, is_banned, referrals_count, ref_credited, gender
             )
-            VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 'm')
+            VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 'm')
             """,
             (user_id, uname, fname, DEFAULT_FREE_LIMIT),
         )
@@ -1153,10 +1162,11 @@ def get_user_pro_source(user_id):
 
 
 def register_user_if_new(tg_user, referrer_id=None):
+    """Регистрирует нового пользователя и привязывает referred_by.
+    Зачёт реферала и выдача наград происходят в credit_referral_on_first_scan() после первого скана."""
     user_id = tg_user.id
     uname = (getattr(tg_user, "username", "") or "").lstrip("@").lower()
     fname = (getattr(tg_user, "first_name", "") or "")[:64]
-    now = int(time.time())
 
     with db_conn() as conn:
         cursor = conn.cursor()
@@ -1186,83 +1196,139 @@ def register_user_if_new(tg_user, referrer_id=None):
             """
             INSERT OR IGNORE INTO users (
                 user_id, username, first_name, free_limit, is_premium,
-                pro_tier, pro_until, is_adult, is_banned, referred_by, referrals_count, gender
+                pro_tier, pro_until, is_adult, is_banned,
+                referred_by, referrals_count, ref_credited, gender
             )
-            VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, 0, 'm')
+            VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, 0, 0, 'm')
             """,
             (user_id, uname, fname, DEFAULT_FREE_LIMIT, valid_referrer),
         )
+        return None, ""
 
-        if cursor.rowcount > 0 and valid_referrer is not None:
-            if REFERRAL_BONUS > 0:
-                cursor.execute(
-                    """
-                    UPDATE users
-                    SET free_limit = free_limit + ?,
-                        referrals_count = COALESCE(referrals_count, 0) + 1
-                    WHERE user_id = ?
-                    """,
-                    (REFERRAL_BONUS, valid_referrer),
-                )
-            else:
-                cursor.execute(
-                    """
-                    UPDATE users
-                    SET referrals_count = COALESCE(referrals_count, 0) + 1
-                    WHERE user_id = ?
-                    """,
-                    (valid_referrer,),
-                )
+
+def credit_referral_on_first_scan(user_id):
+    """Засчитывает реферала пригласившему после первого выполненного скана друга."""
+    now = int(time.time())
+    with db_conn() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT referred_by, COALESCE(ref_credited, 0)
+            FROM users WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        u_row = cursor.fetchone()
+        if not u_row or not u_row[0] or u_row[1]:
+            return None, ""
+
+        referrer_id = int(u_row[0])
+        if referrer_id == user_id:
+            cursor.execute("UPDATE users SET ref_credited = 1 WHERE user_id = ?", (user_id,))
+            return None, ""
+
+        cursor.execute(
+            """
+            UPDATE users
+            SET ref_credited = 1
+            WHERE user_id = ? AND COALESCE(ref_credited, 0) = 0
+            """,
+            (user_id,),
+        )
+        if cursor.rowcount == 0:
+            return None, ""
+
+        cursor.execute(
+            """
+            SELECT COALESCE(is_banned, 0), COALESCE(referrals_count, 0),
+                   COALESCE(ref_milestone_claimed, 0), COALESCE(pro_tier, 0),
+                   COALESCE(pro_until, 0), COALESCE(pro_source, '')
+            FROM users WHERE user_id = ?
+            """,
+            (referrer_id,),
+        )
+        ref_row = cursor.fetchone()
+        if not ref_row or ref_row[0]:
+            return None, ""
+
+        if REFERRAL_BONUS > 0:
             cursor.execute(
                 """
-                SELECT COALESCE(referrals_count, 0), COALESCE(ref_milestone_claimed, 0),
-                       COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '')
-                FROM users WHERE user_id = ?
+                UPDATE users
+                SET free_limit = free_limit + ?,
+                    referrals_count = COALESCE(referrals_count, 0) + 1
+                WHERE user_id = ?
                 """,
-                (valid_referrer,),
+                (REFERRAL_BONUS, referrer_id),
             )
-            row = cursor.fetchone()
-            milestone_notes = []
-            if row:
-                new_refs, claimed, cur_tier, cur_until, cur_source = row
-                had_active_paid = (
-                    cur_tier in (1, 3)
-                    and cur_until > now
-                    and (cur_source or "").strip().lower() in ("pro7", "pro30", "pro180")
-                )
-                new_claimed = claimed
-                for req_refs, pro_days in REF_MILESTONES:
-                    if new_refs >= req_refs and claimed < req_refs:
-                        new_claimed = req_refs
-                        if cur_tier == 2:
-                            bonus_scans = max(2, pro_days)
-                            cursor.execute(
-                                "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
-                                (bonus_scans, valid_referrer),
-                            )
-                            milestone_notes.append(
-                                f"🏆 Ступень <b>{req_refs} друзей</b>: +{bonus_scans} доп. сканов (у тебя уже PRO Навсегда)!"
-                            )
-                        else:
-                            base = max(now, cur_until) if cur_tier in (1, 3) else now
-                            cur_until = base + pro_days * 86400
-                            cur_tier = 1
-                            new_source = cur_source if had_active_paid else "ref"
-                            cursor.execute(
-                                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
-                                (cur_until, new_source, valid_referrer),
-                            )
-                            milestone_notes.append(
-                                f"🏆 Ступень <b>{req_refs} друзей</b>: активирован <b>PRO на {pro_days} дн.</b> (до {format_date_from_ts(cur_until)})!"
-                            )
-                if new_claimed > claimed:
-                    cursor.execute(
-                        "UPDATE users SET ref_milestone_claimed = ? WHERE user_id = ?",
-                        (new_claimed, valid_referrer),
-                    )
-            return valid_referrer, "\n".join(milestone_notes)
+        else:
+            cursor.execute(
+                """
+                UPDATE users
+                SET referrals_count = COALESCE(referrals_count, 0) + 1
+                WHERE user_id = ?
+                """,
+                (referrer_id,),
+            )
 
-        return None, ""
+        new_refs = int(ref_row[1]) + 1
+        claimed = int(ref_row[2])
+        cur_tier = int(ref_row[3])
+        cur_until = int(ref_row[4])
+        cur_source = (ref_row[5] or "").strip().lower()
+
+        had_active_paid = (
+            cur_tier in (1, 3)
+            and cur_until > now
+            and cur_source in ("pro7", "pro30", "pro180")
+        )
+        milestone_notes = []
+        new_claimed = claimed
+        for req_refs, pro_days in REF_MILESTONES:
+            if new_refs >= req_refs and claimed < req_refs:
+                new_claimed = req_refs
+                if cur_tier == 2:
+                    bonus_scans = max(2, pro_days)
+                    cursor.execute(
+                        "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
+                        (bonus_scans, referrer_id),
+                    )
+                    milestone_notes.append(
+                        f"🏆 Ступень <b>{req_refs} друзей</b>: +{bonus_scans} доп. сканов (у тебя уже PRO Навсегда)!"
+                    )
+                else:
+                    base = max(now, cur_until) if cur_tier in (1, 3) else now
+                    cur_until = base + pro_days * 86400
+                    cur_tier = 1
+                    new_source = cur_source if had_active_paid else "ref"
+                    cursor.execute(
+                        "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
+                        (cur_until, new_source, referrer_id),
+                    )
+                    milestone_notes.append(
+                        f"🏆 Ступень <b>{req_refs} друзей</b>: активирован <b>PRO на {pro_days} дн.</b> (до {format_date_from_ts(cur_until)})!"
+                    )
+        if new_claimed > claimed:
+            cursor.execute(
+                "UPDATE users SET ref_milestone_claimed = ? WHERE user_id = ?",
+                (new_claimed, referrer_id),
+            )
+
+        return referrer_id, "\n".join(milestone_notes)
+
+
+def get_pending_referrals_count(user_id):
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT COUNT(*) FROM users
+            WHERE referred_by = ? AND COALESCE(ref_credited, 0) = 0
+            """,
+            (user_id,),
+        )
+        row = c.fetchone()
+    return int(row[0]) if row else 0
 
 
 def resolve_target_user(identifier):
@@ -1377,9 +1443,9 @@ def get_user_access(user_id):
             cursor.execute(
                 """
                 INSERT OR IGNORE INTO users (
-                    user_id, free_limit, is_premium, pro_tier, pro_until, is_adult, referrals_count, gender
+                    user_id, free_limit, is_premium, pro_tier, pro_until, is_adult, referrals_count, ref_credited, gender
                 )
-                VALUES (?, ?, 0, 0, 0, 0, 0, 'm')
+                VALUES (?, ?, 0, 0, 0, 0, 0, 0, 'm')
                 """,
                 (user_id, DEFAULT_FREE_LIMIT),
             )
@@ -2153,20 +2219,6 @@ def activate_promocode_for_user(user_id, raw_code):
                 "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
                 (new_until, new_source, user_id),
             )
-            urow = c.fetchone()
-            cur_tier = urow[0] if urow else 0
-            cur_until = urow[1] if urow else 0
-            if cur_tier == 2:
-                return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
-
-            base = max(now, cur_until) if cur_tier in (1, 3) else now
-            new_until = base + val * 86400
-            c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
-            c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
-            c.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ? WHERE user_id = ?",
-                (new_until, user_id),
-            )
             return (
                 True,
                 "pro_days",
@@ -2303,7 +2355,6 @@ def _expand_landmarks_to_500(lms_3d):
     if len(pts) < 468:
         return pts
 
-    # Если модель вернула 468 точек без 10 точек радужки — синтезируем 10 глазных точек (468..477)
     if len(pts) < 478:
         def _mid(i1, i2):
             return (
@@ -2320,7 +2371,6 @@ def _expand_landmarks_to_500(lms_3d):
     else:
         pts = pts[:478]
 
-    # Вектор подъёма от подбородка (152) к верхней точке MediaPipe (10)
     p10 = pts[10]
     p152 = pts[152]
     up_x = p10[0] - p152[0]
@@ -2330,7 +2380,6 @@ def _expand_landmarks_to_500(lms_3d):
     def _clamp_pt(x, y, z):
         return (max(0.004, min(0.996, x)), max(0.004, min(0.996, y)), z)
 
-    # 11 точек верхней дуги лба / линии роста волос (индексы 478..488; центр трихион = 483)
     hairline_bases = [21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251]
     for i, base_idx in enumerate(hairline_bases):
         t = (i - 5) / 5.0
@@ -2343,7 +2392,6 @@ def _expand_landmarks_to_500(lms_3d):
         nz = bz + up_z * lift + 0.015 * (1.0 - arch)
         pts.append(_clamp_pt(nx, ny, nz))
 
-    # 7 точек срединного пояса лба (индексы 489..495) для плотной сетки верхней трети
     mid_forehead_bases = [54, 103, 67, 10, 297, 332, 284]
     for i, base_idx in enumerate(mid_forehead_bases):
         t = (i - 3) / 3.0
@@ -2355,7 +2403,6 @@ def _expand_landmarks_to_500(lms_3d):
         nz = bz + up_z * lift
         pts.append(_clamp_pt(nx, ny, nz))
 
-    # 4 структурные точки нижнего контура лица и скуловой впадины (индексы 496..499)
     def _blend3(i1, i2, i3, w1, w2, w3):
         return _clamp_pt(
             pts[i1][0] * w1 + pts[i2][0] * w2 + pts[i3][0] * w3,
@@ -2363,10 +2410,10 @@ def _expand_landmarks_to_500(lms_3d):
             pts[i1][2] * w1 + pts[i2][2] * w2 + pts[i3][2] * w3,
         )
 
-    pts.append(_blend3(234, 172, 61, 0.34, 0.36, 0.30))   # 496: правая скулово-щёчная опора
-    pts.append(_blend3(454, 397, 291, 0.34, 0.36, 0.30))  # 497: левая скулово-щёчная опора
-    pts.append(_blend3(132, 172, 136, 0.25, 0.50, 0.25))  # 498: правый гониальный узел
-    pts.append(_blend3(361, 397, 365, 0.25, 0.50, 0.25))  # 499: левый гониальный узел
+    pts.append(_blend3(234, 172, 61, 0.34, 0.36, 0.30))
+    pts.append(_blend3(454, 397, 291, 0.34, 0.36, 0.30))
+    pts.append(_blend3(132, 172, 136, 0.25, 0.50, 0.25))
+    pts.append(_blend3(361, 397, 365, 0.25, 0.50, 0.25))
 
     return pts
 
@@ -3013,7 +3060,6 @@ _FACE_CONTOUR_CHAINS = [
     [98, 97, 2, 326, 327],
     [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
     [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78],
-    # Полная верхняя дуга лба (линия роста волос) и срединный пояс лба (500-точечная сетка)
     [162, 21, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 251, 389],
     [489, 490, 491, 492, 493, 494, 495],
     [469, 470, 471, 472, 469],
@@ -3436,6 +3482,12 @@ def normalize_adult_scores(scores_text, gender="m", geom=None):
     if raw_params:
         params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
 
+        # Выравниваем «Растительность» по «Гармонии» на чисто выбритом/ухоженном лице
+        # (занижение оставляем только если ИИ явно отметил неухоженную/клочковатую бороду <= 4.0)
+        if g == "m" and "Растительность" in params and "Гармония" in params:
+            if float(raw_params.get("Растительность", 5.0)) > 4.0:
+                params["Растительность"] = params["Гармония"]
+
         # Привязываем «Пропорции» к реальному 500-точечному замеру на чистом анфасе (без сильного поворота)
         if geom and geom.get("source") == "mediapipe" and geom.get("prop_score") is not None:
             pose = geom.get("pose") or {}
@@ -3455,7 +3507,7 @@ def normalize_adult_scores(scores_text, gender="m", geom=None):
 
         # Двусторонний баланс по костной базе (глаза, скулы, подбородок, пропорции):
         # 1) Не даём коже/причёске раздуть слабую или обычную костную базу до модельного тира.
-        # 2) Не даём второстепенным мелочам (щетина/круги) просадить реально элитную 3D-анатомию (6.3+).
+        # 2) Не даём второстепенным мелочам просадить реально элитную 3D-анатомию (6.3+).
         core_vals = [params[k] for k in cfg["core_bone_keys"] if k in params]
         if core_vals:
             core_avg = sum(core_vals) / len(core_vals)
@@ -3793,6 +3845,31 @@ def _auto_backup_loop():
 
 def start_auto_backup_worker():
     threading.Thread(target=_auto_backup_loop, name="db-auto-backup", daemon=True).start()
+
+
+def _notify_referral_credited(user_id):
+    """Засчитывает реферала после первого выполненного скана и уведомляет пригласившего."""
+    try:
+        rewarded_referrer, milestone_msg = credit_referral_on_first_scan(user_id)
+        if not rewarded_referrer:
+            return
+        if REFERRAL_BONUS > 0:
+            ref_notice = (
+                f"🎉 Приглашённый друг сделал свой первый скан!\n"
+                f"Начислен бонус: <b>+{REFERRAL_BONUS} бесплатный скан</b>."
+            )
+        else:
+            _, _, ref_cnt, _, _, _, _, _ = get_user_profile_stats(rewarded_referrer)
+            first_req, first_days = REF_MILESTONES[0]
+            ref_notice = (
+                f"🎉 Приглашённый друг сделал свой первый скан — реферал засчитан!\n"
+                f"Засчитано друзей: <b>{ref_cnt}</b> (PRO на {first_days} дн. за {first_req} друзей — см. /ref)."
+            )
+        if milestone_msg:
+            ref_notice += f"\n\n{milestone_msg}"
+        bot.send_message(rewarded_referrer, ref_notice, parse_mode="HTML")
+    except Exception as e:
+        log_error(f"Не удалось уведомить реферера после 1-го скана {user_id}: {e}")
 
 
 def _handle_admin_restore_upload(message):
@@ -4231,6 +4308,7 @@ def build_psl_scale_view(gender="m"):
 def build_profile_cabinet_view(user_id):
     status_line = format_user_status_short(user_id)
     scans_cnt, best_score, ref_count, _, _, _, last_score, prev_score = get_user_profile_stats(user_id)
+    pending_refs = get_pending_referrals_count(user_id)
     g = get_user_gender(user_id)
     cfg = get_gender_config(g)
     best_str = (
@@ -4244,6 +4322,8 @@ def build_profile_cabinet_view(user_id):
         delta_txt = format_score_delta(round(last_score - prev_score, 1)) if prev_score > 0 else ""
         delta_part = f" • {delta_txt}" if delta_txt else ""
         last_line = f"\nПоследний скан: <b>{last_score:.1f}/8</b>{delta_part}"
+
+    pending_part = f" (ожидают скан: {pending_refs})" if pending_refs > 0 else ""
 
     promo_code, discount_pct = get_user_active_discount(user_id)
     promo_line = (
@@ -4266,7 +4346,7 @@ def build_profile_cabinet_view(user_id):
         f"Шкала по умолчанию: <b>{cfg['label_short']}</b>\n"
         f"Всего сканов: <b>{scans_cnt}</b>\n"
         f"Лучший результат: {best_str}{last_line}\n"
-        f"Приглашено друзей: <b>{ref_count}</b>{promo_line}</blockquote>"
+        f"Засчитано друзей: <b>{ref_count}</b>{pending_part}{promo_line}</blockquote>"
         f"{ref_block}"
     )
 
@@ -4399,6 +4479,7 @@ def build_ref_view(user_id):
         return "⏳ Не удалось сформировать ссылку. Попробуй через пару секунд.", InlineKeyboardMarkup()
 
     _, _, ref_count, _, _, _, _, _ = get_user_profile_stats(user_id)
+    pending_refs = get_pending_referrals_count(user_id)
     ref_link = f"https://t.me/{username}?start=ref_{user_id}"
     share_text = "Оцени внешность по 8-балльной шкале в Adonis PSL:"
     share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={quote(share_text)}"
@@ -4424,17 +4505,24 @@ def build_ref_view(user_id):
     else:
         progress_txt = "\n🏆 <b>Все ступени реферальной лестницы пройдены!</b>"
 
+    pending_line = (
+        f"\nОжидают первого скана: <b>{pending_refs}</b>"
+        if pending_refs > 0
+        else ""
+    )
+
     first_req, first_days = REF_MILESTONES[0]
     bonus_line = (
-        f"За каждого нового пользователя по твоей ссылке начисляется <b>+{REFERRAL_BONUS} бесплатный скан</b>."
+        f"За каждого нового пользователя по твоей ссылке, сделавшего хотя бы 1 скан, начисляется <b>+{REFERRAL_BONUS} бесплатный скан</b>."
         if REFERRAL_BONUS > 0
-        else f"Приглашай новых пользователей по своей ссылке и открывай бесплатный <b>PRO-доступ</b> (от {first_req} друзей = PRO на {first_days} дн.)."
+        else f"Приглашай друзей по своей ссылке и открывай бесплатный <b>PRO-доступ</b> (от {first_req} друзей = PRO на {first_days} дн.).\n"
+             "<i>Друг засчитывается после того, как сделает хотя бы 1 скан в боте.</i>"
     )
 
     text = (
         "<b>🤝 Пригласить друзей</b>\n\n"
         f"<blockquote>{bonus_line}\n"
-        f"Приглашено друзей: <b>{ref_count}</b>{progress_txt}</blockquote>\n\n"
+        f"Засчитано друзей: <b>{ref_count}</b>{pending_line}{progress_txt}</blockquote>\n\n"
         "<b>🏆 Реферальная лестница:</b>\n"
         + "\n".join(ladder_lines)
         + f"\n\nТвоя ссылка (нажми, чтобы скопировать):\n<code>{html.escape(ref_link)}</code>"
@@ -4514,26 +4602,7 @@ def cmd_start(message):
 
     referrer_id = parse_referrer_id(message.text)
     start_promo = parse_start_promo(message.text)
-    rewarded_referrer, milestone_msg = register_user_if_new(message.from_user, referrer_id=referrer_id)
-    if rewarded_referrer:
-        try:
-            if REFERRAL_BONUS > 0:
-                ref_notice = (
-                    f"🎉 По твоей ссылке присоединился новый пользователь!\n"
-                    f"Начислен бонус: <b>+{REFERRAL_BONUS} бесплатный скан</b>."
-                )
-            else:
-                _, _, ref_cnt, _, _, _, _, _ = get_user_profile_stats(rewarded_referrer)
-                first_req, first_days = REF_MILESTONES[0]
-                ref_notice = (
-                    f"🎉 По твоей ссылке присоединился новый пользователь!\n"
-                    f"Приглашено друзей: <b>{ref_cnt}</b> (PRO на {first_days} дн. за {first_req} друзей — см. /ref)."
-                )
-            if milestone_msg:
-                ref_notice += f"\n\n{milestone_msg}"
-            bot.send_message(rewarded_referrer, ref_notice, parse_mode="HTML")
-        except Exception as e:
-            log_error(f"Не удалось уведомить реферера {rewarded_referrer}: {e}")
+    register_user_if_new(message.from_user, referrer_id=referrer_id)
 
     if start_promo:
         _, _, promo_msg = activate_promocode_for_user(user_id, start_promo)
@@ -4738,6 +4807,7 @@ def get_bot_stats_text():
 def build_user_dossier_text(target_id):
     free_limit, pro_tier, pro_until, is_adult = get_user_access(target_id)
     scans_cnt, best_score, ref_count, uname, fname, banned, last_score, prev_score = get_user_profile_stats(target_id)
+    pending_refs = get_pending_referrals_count(target_id)
     g_label = get_gender_config(get_user_gender(target_id))["label_short"]
     pro_source = get_user_pro_source(target_id) if pro_tier > 0 else ""
 
@@ -4752,6 +4822,7 @@ def build_user_dossier_text(target_id):
         tier_str = f"⚡ Базовый (сканов: {free_limit})"
 
     source_line = f"\nИсточник PRO: <b>{format_pro_source(pro_source, pro_tier)}</b>" if pro_tier > 0 else ""
+    pending_part = f" (ожидают скан: {pending_refs})" if pending_refs > 0 else ""
 
     uname_str = f"@{uname}" if uname else "нет"
     ban_str = "⛔ Забанен" if banned else "✅ Активен"
@@ -4770,7 +4841,7 @@ def build_user_dossier_text(target_id):
         f"Статус: {ban_str} | 18+: {'да' if is_adult else 'нет'} | Шкала: {g_label}\n"
         f"Тариф: {tier_str}{source_line}\n"
         f"Сканов всего: <b>{scans_cnt}</b> | Лучший: <b>{best_str}</b> | Последний: <b>{last_str}</b>\n"
-        f"Рефералов: <b>{ref_count}</b>"
+        f"Рефералов: <b>{ref_count}</b>{pending_part}"
         "</blockquote>"
     )
 
@@ -5091,21 +5162,6 @@ def handle_admin_dot_commands(message):
     if m_pro_list:
         flt = (m_pro_list.group(1) or "").strip()
         bot.reply_to(message, build_pro_list_text(flt), parse_mode="HTML")
-        return
-        lines = []
-        for uid, uname, fname, flim, ptier, scnt, bscore in rows:
-            tag = f"@{uname}" if uname else (fname or str(uid))
-            tier_icon = "💎" if ptier == 2 else ("👑" if ptier == 1 else ("✨" if ptier == 3 else "⚡"))
-            score_part = f" | max {bscore:.1f}" if bscore > 0 else ""
-            lines.append(
-                f"{tier_icon} <code>{uid}</code> ({html.escape(tag[:20])}) — "
-                f"баланс: <b>{flim}</b> | сканов: <b>{scnt}</b>{score_part}"
-            )
-        bot.reply_to(
-            message,
-            f"<b>👥 Последние {len(rows)} пользователей</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>",
-            parse_mode="HTML",
-        )
         return
 
     m_give_all = re.match(
@@ -6128,6 +6184,7 @@ def process_battle_photos(msg1, msg2, gender="m", status_msg=None):
             bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=markup)
         battle_completed = True
         record_user_scan_stats(user_id, score=None, scan_increment=BATTLE_SCAN_COST)
+        _notify_referral_credited(user_id)
 
     except Exception as e:
         log_error(f"Ошибка в process_battle_photos: {e}")
@@ -6197,6 +6254,7 @@ def process_adult_photo(message, status_msg=None, gender="m"):
                     "UPDATE photo_cache SET source_file_id = ? WHERE photo_hash = ?",
                     (source_file_id, photo_hash),
                 )
+        _notify_referral_credited(user_id)
         return
 
     consumed_mode = None
@@ -6315,6 +6373,7 @@ def process_adult_photo(message, status_msg=None, gender="m"):
             source_file_id=source_file_id,
         )
         record_user_scan_stats(user_id, score=final_score)
+        _notify_referral_credited(user_id)
 
     except Exception as e:
         log_error(f"Ошибка в process_adult_photo: {e}")
@@ -6384,6 +6443,7 @@ def process_profile_photo(message, status_msg=None, gender="m"):
             card_file_id=card_file_id,
             gender=g,
         )
+        _notify_referral_credited(user_id)
         return
 
     consumed_mode = None
@@ -6459,6 +6519,7 @@ def process_profile_photo(message, status_msg=None, gender="m"):
         scan_completed = True
         cache_put(photo_hash, profile_data["summary_text"], full_text, card_image=card_bytes, card_file_id=sent_file_id)
         record_user_scan_stats(user_id, score=None)
+        _notify_referral_credited(user_id)
 
     except Exception as e:
         log_error(f"Ошибка в process_profile_photo: {e}")
