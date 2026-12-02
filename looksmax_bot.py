@@ -3251,6 +3251,7 @@ def _analyze_skin_cv(rgb_arr, pts_px, cheek_w_px):
 
         bio_textures = []
         tone_spreads = []
+        patch_rg_means = []
         red_spikes = []
         noise_levels = []
 
@@ -3277,20 +3278,27 @@ def _analyze_skin_cv(rgb_arr, pts_px, cheek_w_px):
             rg_diff = rn - gn
             rg_med = float(np.median(rg_diff))
             rg_mad = float(np.median(np.abs(rg_diff - rg_med)))
-            red_outlier_pct = float(np.mean((rg_diff - rg_med) > 0.035))
+            red_outlier_pct = float(np.mean((rg_diff - rg_med) > 0.030))
             tone_spreads.append(rg_mad)
+            patch_rg_means.append(rg_med)
             red_spikes.append(red_outlier_pct)
 
         avg_relief = float(np.mean(bio_textures))
         avg_noise = float(np.mean(noise_levels))
         avg_tone_mad = float(np.mean(tone_spreads))
+        inter_zone_diff = float(np.std(patch_rg_means)) if len(patch_rg_means) >= 2 else 0.0
         avg_red_outliers = float(np.mean(red_spikes))
 
-        tex_score = 7.7 - max(0.0, avg_relief - 1.15) * 0.72 - avg_red_outliers * 4.5
-        tex_score = round(max(1.8, min(7.6, tex_score)), 1)
+        tex_score = 6.5 - max(0.0, avg_relief - 0.95) * 0.62 - avg_red_outliers * 4.2
+        tex_score = round(max(2.2, min(7.0, tex_score)), 1)
 
-        tone_score = 7.6 - max(0.0, avg_tone_mad - 0.0055) * 145.0 - avg_red_outliers * 6.0
-        tone_score = round(max(1.8, min(7.6, tone_score)), 1)
+        tone_score = (
+            6.0
+            - max(0.0, avg_tone_mad - 0.004) * 130.0
+            - max(0.0, inter_zone_diff - 0.007) * 65.0
+            - avg_red_outliers * 5.5
+        )
+        tone_score = round(max(2.2, min(6.5, tone_score)), 1)
 
         ue_w = max(10.0, cheek_w_px * 0.09)
         ue_h = max(7.0, cheek_w_px * 0.045)
@@ -3313,12 +3321,16 @@ def _analyze_skin_cv(rgb_arr, pts_px, cheek_w_px):
             blue_shifts.append(max(0.0, b_ue - b_ck))
 
         if contrasts:
-            dark_val = min(contrasts) * 0.65 + float(np.mean(contrasts)) * 0.35
+            dark_val = min(contrasts) * 0.70 + float(np.mean(contrasts)) * 0.30
             blue_val = float(np.mean(blue_shifts)) if blue_shifts else 0.0
-            circles_score = 7.4 - max(0.0, dark_val - 0.04) * 14.5 - blue_val * 22.0
-            circles_score = round(max(1.8, min(7.6, circles_score)), 1)
+            circles_score = (
+                6.4
+                - max(0.0, dark_val - 0.17) * 8.0
+                - max(0.0, blue_val - 0.018) * 10.0
+            )
+            circles_score = round(max(3.4, min(6.6, circles_score)), 1)
         else:
-            circles_score = 5.2
+            circles_score = 5.5
 
         high_noise = avg_noise > 6.5
         possible_blur = avg_relief < 0.75 and avg_noise < 1.2
@@ -3510,7 +3522,7 @@ def format_geometry_for_prompt(geom):
     if not geom:
         return ""
     lines = [
-        f"ОБЪЕКТИВНЫЕ 3D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ (используй как фундамент, не выдумывай другие цифры):",
+        f"ОБЪЕКТИВНЫЕ 3D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ (используй как ориентир, не выдумывай другие цифры):",
         f"- Форма лица: {geom.get('face_shape', 'Овальное')}",
         f"- Поза головы: поворот yaw {geom.get('yaw_deg', 0):+.1f}°, наклон pitch {geom.get('pitch_deg', 0):+.1f}°",
         f"- 18-парная 3D-симметрия: {geom.get('symmetry_pct', 90.0):.1f}%",
@@ -3539,10 +3551,8 @@ def format_geometry_for_prompt(geom):
         elif skin_cv.get("possible_blur"):
             note = " [возможен бьюти-фильтр/размытие — не завышай искусственно]"
         lines.append(
-            f"- CV-анализ кожи (с фильтрацией шума и боковой тени): "
-            f"текстура ~{skin_cv['texture_score']:.1f}/8, "
-            f"тон ~{skin_cv['tone_score']:.1f}/8, "
-            f"подглазничная зона ~{skin_cv['circles_score']:.1f}/8{note}"
+            f"- Ориентир CV по коже: текстура ~{skin_cv['texture_score']:.1f}/8, "
+            f"тон ~{skin_cv['tone_score']:.1f}/8{note}"
         )
     return "\n".join(lines)
 
@@ -3810,12 +3820,13 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         return None, None, None, "", {}
 
     params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
+    low_txt = (raw + " " + (full_text or "")).lower()
 
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
         core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
         core_avg = sum(core_vals) / len(core_vals) if core_vals else params["Пропорции"]
-        w_bio = 0.25 if core_avg >= 6.2 else 0.40
+        w_bio = 0.20 if core_avg >= 5.6 else 0.30
         params["Пропорции"] = round(
             max(1.0, min(8.0, params["Пропорции"] * (1.0 - w_bio) + float(bio_score) * w_bio)),
             1,
@@ -3823,22 +3834,47 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
 
     skin_cv = (geom or {}).get("skin_cv")
     if skin_cv and not skin_cv.get("possible_blur"):
-        w_tex = 0.20 if skin_cv.get("high_noise") else 0.30
         if "Текстура кожи" in params:
             cv_t = float(skin_cv["texture_score"])
+            w_tex = 0.20 if skin_cv.get("high_noise") else 0.25
             if skin_cv.get("high_noise") and params["Текстура кожи"] < cv_t:
-                params["Текстура кожи"] = round(params["Текстура кожи"] * 0.65 + cv_t * 0.35, 1)
+                params["Текстура кожи"] = round(params["Текстура кожи"] * 0.70 + cv_t * 0.30, 1)
             else:
                 params["Текстура кожи"] = round(params["Текстура кожи"] * (1.0 - w_tex) + cv_t * w_tex, 1)
+
         if "Тон кожи" in params:
             cv_tn = float(skin_cv["tone_score"])
-            params["Тон кожи"] = round(params["Тон кожи"] * 0.72 + cv_tn * 0.28, 1)
-        if "Тёмные круги" in params:
+            params["Тон кожи"] = round(params["Тон кожи"] * 0.65 + cv_tn * 0.35, 1)
+
+    if "Тон кожи" in params and "Текстура кожи" in params:
+        harmony_ref = params.get("Гармония", params["Текстура кожи"])
+        tone_ceiling = min(6.8, max(params["Текстура кожи"] + 0.7, harmony_ref + 0.9))
+        if params["Тон кожи"] > tone_ceiling:
+            params["Тон кожи"] = round(tone_ceiling, 1)
+
+    severe_circles_words = (
+        "выраженные тёмные круги",
+        "выраженные темные круги",
+        "глубокие тёмные круги",
+        "глубокие темные круги",
+        "сильные мешки",
+        "выраженные мешки",
+        "сильная пигментация под глазами",
+        "резкие синяки",
+        "сильные синяки",
+    )
+    has_severe_circles = any(sw in low_txt for sw in severe_circles_words)
+
+    if "Тёмные круги" in params and "Гармония" in params:
+        harm_v = params["Гармония"]
+        if skin_cv and not skin_cv.get("possible_blur"):
             cv_c = float(skin_cv["circles_score"])
-            params["Тёмные круги"] = round(params["Тёмные круги"] * 0.72 + cv_c * 0.28, 1)
+            if params["Тёмные круги"] < cv_c:
+                params["Тёмные круги"] = round(params["Тёмные круги"] * 0.55 + cv_c * 0.45, 1)
+        if not has_severe_circles and params["Тёмные круги"] < harm_v:
+            params["Тёмные круги"] = harm_v
 
     if g == "m" and "Растительность" in params and "Гармония" in params:
-        low_txt = (raw + " " + (full_text or "")).lower()
         messy_words = ("неряшлив", "неухож", "клочк", "неравномерн", "редкая бород", "редкая щетин")
         if not any(mw in low_txt for mw in messy_words):
             params["Растительность"] = params["Гармония"]
@@ -3853,7 +3889,17 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
 
     w_sum = sum(params[k] * weights.get(k, 0.05) for k in params)
     w_tot = sum(weights.get(k, 0.05) for k in params)
-    final_score = round(max(1.0, min(8.0, w_sum / max(1e-6, w_tot))), 1)
+    score_all = w_sum / max(1e-6, w_tot)
+
+    if not has_severe_circles and "Тёмные круги" in params:
+        w_sum_nc = sum(params[k] * weights.get(k, 0.05) for k in params if k != "Тёмные круги")
+        w_tot_nc = sum(weights.get(k, 0.05) for k in params if k != "Тёмные круги")
+        score_nc = w_sum_nc / max(1e-6, w_tot_nc)
+        final_raw = max(score_all, score_nc)
+    else:
+        final_raw = score_all
+
+    final_score = round(max(1.0, min(8.0, final_raw)), 1)
     category = category_by_score(final_score, gender=g)
 
     m_verd = re.search(r"(?im)^Вердикт[:\s]+(.+)$", raw)
