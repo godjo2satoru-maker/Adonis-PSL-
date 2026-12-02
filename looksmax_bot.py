@@ -2791,685 +2791,665 @@ def claim_channel_bonus(user_id):
         return c.rowcount > 0
 _gemini_local = threading.local()
 _font_cache = {}
+_font_path_cache = {}
 _font_lock = threading.Lock()
 _mp_lock = threading.Lock()
 _mp_landmarker = None
-_mp_legacy_mesh = None
 _mp_init_tried = False
-_mp_mode = None  # "tasks" | "legacy" | None
 
 
-def _get_gemini_session():
-    sess = getattr(_gemini_local, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        _gemini_local.session = sess
-    return sess
-
-
-def download_telegram_image_bytes(file_id, max_size=MAX_IMAGE_FILE_SIZE):
-    file_info = bot.get_file(file_id)
-    if getattr(file_info, "file_size", 0) and file_info.file_size > max_size:
-        raise ValueError("Файл слишком большой (максимум 15 МБ).")
-    raw = bot.download_file(file_info.file_path)
-    if not raw:
-        raise ValueError("Не удалось скачать изображение из Telegram.")
-    if len(raw) > max_size:
-        raise ValueError("Файл слишком большой (максимум 15 МБ).")
-    return raw
-
-
-def preprocess_image_bytes(raw_bytes, max_side=1280):
-    with io.BytesIO(raw_bytes) as bio, Image.open(bio) as img:
-        img = ImageOps.exif_transpose(img)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        w, h = img.size
-        if w < 64 or h < 64:
-            raise ValueError("Изображение слишком маленькое. Пришли чёткое фото лица.")
-        if max(w, h) > max_side:
-            scale = max_side / float(max(w, h))
-            nw = max(64, int(round(w * scale)))
-            nh = max(64, int(round(h * scale)))
-            img = img.resize((nw, nh), Image.Resampling.LANCZOS)
-            w, h = nw, nh
-        with io.BytesIO() as out:
-            img.save(out, format="JPEG", quality=92, optimize=True)
-            return out.getvalue(), (w, h)
-
-
-def _ensure_landmarker_model_file():
-    if os.path.isfile(FACE_LANDMARKER_MODEL_PATH) and os.path.getsize(FACE_LANDMARKER_MODEL_PATH) > 500_000:
-        return True
+def _font_supports_cyrillic(font_path):
+    if not font_path or not os.path.isfile(font_path):
+        return False
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(FACE_LANDMARKER_MODEL_PATH)), exist_ok=True)
-        tmp_path = FACE_LANDMARKER_MODEL_PATH + ".part"
-        resp = requests.get(FACE_LANDMARKER_MODEL_URL, timeout=(10, 60), stream=True)
-        resp.raise_for_status()
-        with open(tmp_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=131072):
-                if chunk:
-                    f.write(chunk)
-        if os.path.getsize(tmp_path) > 500_000:
-            os.replace(tmp_path, FACE_LANDMARKER_MODEL_PATH)
-            print(f"[MediaPipe] Модель скачана: {FACE_LANDMARKER_MODEL_PATH}")
-            return True
-    except Exception as e:
-        log_error(f"Не удалось скачать face_landmarker.task: {e}")
-    return False
-
-
-def _init_mediapipe_once():
-    global _mp_landmarker, _mp_legacy_mesh, _mp_init_tried, _mp_mode
-    with _mp_lock:
-        if _mp_init_tried:
-            return _mp_mode is not None
-        _mp_init_tried = True
-        if mp is None or np is None:
-            _mp_mode = None
+        f = ImageFont.truetype(font_path, size=24)
+        m_cyr = bytes(f.getmask("Ж"))
+        m_lat = bytes(f.getmask("A"))
+        m_unk = bytes(f.getmask("\uffff"))
+        if not m_cyr or not m_lat:
             return False
-
-        # Попытка 1: современный Tasks API (FaceLandmarker, 478 точек)
-        try:
-            if hasattr(mp, "tasks") and _ensure_landmarker_model_file():
-                from mediapipe.tasks import python as mp_python
-                from mediapipe.tasks.python import vision as mp_vision
-
-                base_opts = mp_python.BaseOptions(model_asset_path=FACE_LANDMARKER_MODEL_PATH)
-                opts = mp_vision.FaceLandmarkerOptions(
-                    base_options=base_opts,
-                    running_mode=mp_vision.RunningMode.IMAGE,
-                    num_faces=1,
-                    min_face_detection_confidence=0.45,
-                    min_face_presence_confidence=0.45,
-                    output_face_blendshapes=False,
-                    output_facial_transformation_matrixes=False,
-                )
-                _mp_landmarker = mp_vision.FaceLandmarker.create_from_options(opts)
-                _mp_mode = "tasks"
-                print("[MediaPipe] FaceLandmarker (Tasks API) активен.")
-                return True
-        except Exception as e:
-            log_error(f"MediaPipe Tasks API недоступен: {e}")
-
-        # Попытка 2: legacy FaceMesh
-        try:
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
-                _mp_legacy_mesh = mp.solutions.face_mesh.FaceMesh(
-                    static_image_mode=True,
-                    max_num_faces=1,
-                    refine_landmarks=True,
-                    min_detection_confidence=0.45,
-                )
-                _mp_mode = "legacy"
-                print("[MediaPipe] FaceMesh (Legacy API) активен.")
-                return True
-        except Exception as e:
-            log_error(f"MediaPipe Legacy API недоступен: {e}")
-
-        _mp_mode = None
+        return m_cyr != m_unk
+    except Exception:
         return False
 
 
-def is_mediapipe_available():
-    return _init_mediapipe_once()
+def _download_cyrillic_font(bold=False):
+    fname = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    fonts_dir = os.path.join(_DB_DIR, "fonts")
+    target = os.path.join(fonts_dir, fname)
+    if _font_supports_cyrillic(target):
+        return target
 
+    urls = (
+        [
+            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
+            "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
+            "https://cdn.jsdelivr.net/gh/dejavu-fonts/dejavu-fonts@master/ttf/DejaVuSans-Bold.ttf",
+            "https://raw.githubusercontent.com/googlefonts/roboto/main/src/hinted/Roboto-Bold.ttf",
+        ]
+        if bold
+        else [
+            "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+            "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf",
+            "https://cdn.jsdelivr.net/gh/dejavu-fonts/dejavu-fonts@master/ttf/DejaVuSans.ttf",
+            "https://raw.githubusercontent.com/googlefonts/roboto/main/src/hinted/Roboto-Regular.ttf",
+        ]
+    )
 
-def _detect_raw_landmarks(rgb_np):
-    if not _init_mediapipe_once():
-        return None
-    with _mp_lock:
+    try:
+        os.makedirs(fonts_dir, exist_ok=True)
+    except OSError:
+        fonts_dir = tempfile.gettempdir()
+        target = os.path.join(fonts_dir, fname)
+
+    for url in urls:
+        tmp = target + ".part"
         try:
-            if _mp_mode == "tasks" and _mp_landmarker is not None:
-                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_np)
-                res = _mp_landmarker.detect(mp_img)
-                if not res or not res.face_landmarks:
-                    return None
-                return res.face_landmarks[0]
-            if _mp_mode == "legacy" and _mp_legacy_mesh is not None:
-                res = _mp_legacy_mesh.process(rgb_np)
-                if not res or not res.multi_face_landmarks:
-                    return None
-                return res.multi_face_landmarks[0].landmark
+            resp = requests.get(url, timeout=(10, 30), stream=True)
+            resp.raise_for_status()
+            with open(tmp, "wb") as out:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        out.write(chunk)
+            if os.path.getsize(tmp) > 40_000 and _font_supports_cyrillic(tmp):
+                os.replace(tmp, target)
+                print(f"[Fonts] Кириллический шрифт загружен: {target}")
+                return target
         except Exception as e:
-            log_error(f"Ошибка распознавания MediaPipe: {e}")
-            return None
+            log_error(f"Не удалось скачать шрифт {url}: {e}")
+        finally:
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
     return None
 
 
-def _estimate_head_pose(pts_px):
-    """Оценивает углы поворота головы (yaw, pitch, roll в градусах) по 3D-точкам."""
-    le = pts_px[33]
-    re = pts_px[263]
-    nose = pts_px[1]
-    forehead = pts_px[10]
-    chin = pts_px[152]
+def _find_font_path(bold=False):
+    b = bool(bold)
+    if b in _font_path_cache:
+        return _font_path_cache[b]
 
-    dx_eye = float(re[0] - le[0])
-    dy_eye = float(re[1] - le[1])
-    dz_eye = float(re[2] - le[2])
-    eye_dist = max(1e-5, math.hypot(dx_eye, dy_eye))
+    local_fname = "DejaVuSans-Bold.ttf" if b else "DejaVuSans.ttf"
+    candidates = [
+        os.path.join(_DB_DIR, "fonts", local_fname),
+        os.path.join(tempfile.gettempdir(), local_fname),
+    ]
+    candidates.extend(
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+        ]
+        if b
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+        ]
+    )
 
-    roll = math.degrees(math.atan2(dy_eye, max(1e-5, dx_eye)))
-    yaw_z = math.degrees(math.atan2(dz_eye, eye_dist))
-    eye_mid_x = 0.5 * (le[0] + re[0])
-    yaw_x = ((nose[0] - eye_mid_x) / eye_dist) * 48.0
-    yaw = 0.55 * yaw_z + 0.45 * yaw_x
+    for path in candidates:
+        if _font_supports_cyrillic(path):
+            _font_path_cache[b] = path
+            return path
 
-    face_dy = float(chin[1] - forehead[1])
-    face_dz = float(chin[2] - forehead[2])
-    pitch = math.degrees(math.atan2(face_dz, max(1e-5, face_dy)))
+    if os.path.isdir("/usr/share/fonts"):
+        preferred = (
+            ("dejavusans-bold", "liberationsans-bold", "notosans-bold")
+            if b
+            else ("dejavusans.", "liberationsans-regular", "notosans-regular")
+        )
+        fallback_sys = None
+        for root_dir, _, files in os.walk("/usr/share/fonts"):
+            for fn in files:
+                low_fn = fn.lower()
+                if not low_fn.endswith(".ttf"):
+                    continue
+                full_p = os.path.join(root_dir, fn)
+                if any(p in low_fn for p in preferred) and _font_supports_cyrillic(full_p):
+                    _font_path_cache[b] = full_p
+                    return full_p
+                if (
+                    fallback_sys is None
+                    and ("sans" in low_fn or "dejavu" in low_fn)
+                    and _font_supports_cyrillic(full_p)
+                ):
+                    fallback_sys = full_p
+        if fallback_sys:
+            _font_path_cache[b] = fallback_sys
+            return fallback_sys
 
-    return {
-        "yaw": max(-45.0, min(45.0, float(yaw))),
-        "pitch": max(-35.0, min(35.0, float(pitch))),
-        "roll": max(-35.0, min(35.0, float(roll))),
-    }
+    downloaded = _download_cyrillic_font(bold=b)
+    if downloaded:
+        _font_path_cache[b] = downloaded
+        return downloaded
 
-
-def _align_points_3d(pts_px, pose):
-    """Выравнивает 3D-облако точек лица, компенсируя roll, yaw и pitch."""
-    center = pts_px[168].copy()
-    shifted = pts_px - center
-
-    r_rad = -math.radians(pose["roll"])
-    y_rad = -math.radians(pose["yaw"] * 0.72)
-    p_rad = -math.radians(pose["pitch"] * 0.65)
-
-    cr, sr = math.cos(r_rad), math.sin(r_rad)
-    rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-    cy, sy = math.cos(y_rad), math.sin(y_rad)
-    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
-
-    cp, sp = math.cos(p_rad), math.sin(p_rad)
-    rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
-
-    rot = rx @ ry @ rz
-    aligned = shifted @ rot.T + center
-    return aligned
-
-
-def _build_500_mesh_points(pts_norm):
-    """Дополняет 478 точек MediaPipe 22 синтетическими точками лба, линии роста волос и скул -> 500 точек."""
-    base_list = [(float(p[0]), float(p[1])) for p in pts_norm]
-    if len(base_list) < 468:
-        return base_list
-
-    # Вектор вверх по вертикальной оси лица (от переносицы 168 к верхней точке 10)
-    p10 = np.array(base_list[10], dtype=np.float64)
-    p168 = np.array(base_list[168], dtype=np.float64)
-    p152 = np.array(base_list[152], dtype=np.float64)
-    up_vec = p10 - p168
-    face_h = float(np.linalg.norm(p152 - p10))
-    up_norm = float(np.linalg.norm(up_vec))
-    if up_norm < 1e-5:
-        up_dir = np.array([0.0, -1.0])
-    else:
-        up_dir = up_vec / up_norm
-
-    # Верхняя дуга лба (линия роста волос) по 11 ключевым точкам верхней границы лица
-    top_ring = [54, 103, 67, 109, 10, 338, 297, 332, 284]
-    hair_shift = face_h * 0.145
-    extra = []
-    for idx in top_ring:
-        pt = np.array(base_list[idx], dtype=np.float64)
-        # Центр дуги чуть выше краёв
-        center_w = 1.0 - min(0.55, abs(pt[0] - p10[0]) / max(1e-5, face_h * 0.45))
-        hp = pt + up_dir * (hair_shift * (0.62 + 0.38 * center_w))
-        extra.append((float(max(0.01, min(0.99, hp[0]))), float(max(0.01, min(0.99, hp[1])))))
-
-    # Срединный пояс лба (9 точек между бровями и верхней дугой)
-    brow_ref = [70, 63, 105, 66, 9, 296, 334, 293, 300]
-    for b_idx, t_idx in zip(brow_ref, top_ring):
-        bp = np.array(base_list[b_idx], dtype=np.float64)
-        tp = np.array(base_list[t_idx], dtype=np.float64)
-        mp_pt = bp * 0.48 + tp * 0.52
-        extra.append((float(mp_pt[0]), float(mp_pt[1])))
-
-    # 4 опорные скуло-гониальные точки (левая/правая скуловая дуга и угол челюсти)
-    for a_idx, b_idx in ((234, 116), (454, 345), (172, 136), (397, 365)):
-        pa = np.array(base_list[a_idx], dtype=np.float64)
-        pb = np.array(base_list[b_idx], dtype=np.float64)
-        m_pt = 0.5 * (pa + pb)
-        extra.append((float(m_pt[0]), float(m_pt[1])))
-
-    full_pts = base_list + extra
-    # Добиваем или обрезаем ровно до 500
-    while len(full_pts) < 500:
-        full_pts.append(base_list[len(full_pts) % len(base_list)])
-    return full_pts[:500]
+    return None
 
 
-def _compute_18pair_symmetry(aligned_pts, pose):
-    """Вычисляет точную 18-парную 3D-симметрию с компенсацией поворота головы и разбивкой по 4 зонам."""
-    n_pts = len(aligned_pts)
-    mid_indices = [10, 168, 6, 197, 195, 5, 4, 1, 2, 164, 0, 17, 18, 200, 199, 175, 152]
-    x_mid = float(np.median([aligned_pts[i][0] for i in mid_indices if i < n_pts]))
-
-    face_w = max(1.0, float(np.linalg.norm(aligned_pts[454][:2] - aligned_pts[234][:2])))
-    face_h = max(1.0, float(np.linalg.norm(aligned_pts[152][:2] - aligned_pts[10][:2])))
-    yaw_abs = abs(float(pose.get("yaw", 0.0)))
-    # При небольшом повороте горизонтальное проецирование чуть мягче штрафуется
-    yaw_tol = 1.0 + min(0.55, yaw_abs / 32.0)
-
-    iris_pair = (468, 473) if n_pts >= 474 else (160, 387)
-    zone_pairs = {
-        "eyes": [(33, 263), (133, 362), (159, 386), (145, 374), iris_pair],
-        "brows": [(70, 300), (63, 293), (105, 334), (107, 336)],
-        "midface": [(48, 278), (61, 291), (39, 269), (84, 314)],
-        "contour": [(234, 454), (116, 345), (123, 352), (172, 397), (148, 377)],
-    }
-    zone_weights = {
-        "eyes": 0.32,
-        "brows": 0.18,
-        "midface": 0.24,
-        "contour": 0.26,
-    }
-
-    zone_scores = {}
-    for zname, pairs in zone_pairs.items():
-        errs = []
-        for l_idx, r_idx in pairs:
-            if l_idx >= n_pts or r_idx >= n_pts:
-                continue
-            pl = aligned_pts[l_idx]
-            pr = aligned_pts[r_idx]
-            dl_x = abs(float(pl[0]) - x_mid)
-            dr_x = abs(float(pr[0]) - x_mid)
-            err_x = abs(dl_x - dr_x) / (face_w * yaw_tol)
-            err_y = abs(float(pl[1]) - float(pr[1])) / face_h
-            # Вертикальный перекос глазом заметнее горизонтального
-            pair_err = math.hypot(err_x * 1.15, err_y * 1.65)
-            errs.append(pair_err)
-
-        if not errs:
-            zone_scores[zname] = 90.0
-            continue
-        mean_err = float(np.mean(errs))
-        # Калибровка: 0.012 -> ~97%, 0.032 -> ~92%, 0.060 -> ~85%, 0.100 -> ~76%
-        z_pct = 100.0 * math.exp(-mean_err * 2.55)
-        zone_scores[zname] = round(max(68.0, min(98.8, z_pct)), 1)
-
-    total_pct = sum(zone_scores[k] * zone_weights[k] for k in zone_weights)
-    total_pct = round(max(68.0, min(98.5, total_pct)), 1)
-
-    if total_pct >= 95.0:
-        sym_status, sym_tone = "Идеал", "green"
-    elif total_pct >= 92.0:
-        sym_status, sym_tone = "Близко к идеалу", "green"
-    elif total_pct >= 87.5:
-        sym_status, sym_tone = "В норме", "blue"
-    elif total_pct >= 83.0:
-        sym_status, sym_tone = "Зона роста", "amber"
-    else:
-        sym_status, sym_tone = "Асимметрия", "red"
-
-    return total_pct, sym_status, sym_tone, zone_scores
+def get_font(size, bold=False):
+    key = (int(size), bool(bold))
+    with _font_lock:
+        if key in _font_cache:
+            return _font_cache[key]
+        path = _find_font_path(bold=bold)
+        try:
+            font = (
+                ImageFont.truetype(path, size=int(size))
+                if path
+                else ImageFont.load_default(size=int(size))
+            )
+        except Exception:
+            font = ImageFont.load_default()
+        _font_cache[key] = font
+        return font
 
 
-def _box_blur_2d(arr, radius):
-    """Быстрое сепарабельное усреднение (box blur) на чистом numpy без OpenCV."""
-    r = int(radius)
-    if r <= 0 or arr.shape[0] < 3 or arr.shape[1] < 3:
-        return arr.astype(np.float64, copy=True)
-    k = 2 * r + 1
-    padded_h = np.pad(arr.astype(np.float64), ((0, 0), (r, r)), mode="edge")
-    csum_h = np.cumsum(np.pad(padded_h, ((0, 0), (1, 0)), mode="constant"), axis=1)
-    blur_h = (csum_h[:, k:] - csum_h[:, :-k]) / float(k)
-
-    padded_v = np.pad(blur_h, ((r, r), (0, 0)), mode="edge")
-    csum_v = np.cumsum(np.pad(padded_v, ((1, 0), (0, 0)), mode="constant"), axis=0)
-    blur_v = (csum_v[k:, :] - csum_v[:-k, :]) / float(k)
-    return blur_v
+def _fit_font(draw, text, max_w, base_size, min_size=8, bold=True):
+    sz = int(base_size)
+    txt = str(text or "")
+    while sz > int(min_size):
+        f = get_font(sz, bold=bold)
+        if draw.textlength(txt, font=f) <= max_w:
+            return f
+        sz -= 1
+    return get_font(int(min_size), bold=bold)
 
 
-def _extract_patch(rgb_arr, cx, cy, half_w, half_h):
-    h, w, _ = rgb_arr.shape
-    x0 = max(0, int(round(cx - half_w)))
-    x1 = min(w, int(round(cx + half_w)))
-    y0 = max(0, int(round(cy - half_h)))
-    y1 = min(h, int(round(cy + half_h)))
-    if (x1 - x0) < 10 or (y1 - y0) < 10:
-        return None
-    return rgb_arr[y0:y1, x0:x1].astype(np.float64)
+def _wrap_card_text(draw, text, font, max_width, max_lines=2):
+    words = (text or "").split()
+    lines = []
+    cur = ""
+    truncated = False
+    for word in words:
+        cand = f"{cur} {word}".strip()
+        if draw.textlength(cand, font=font) <= max_width:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+                if len(lines) >= max_lines:
+                    truncated = True
+                    cur = ""
+                    break
+            cur = word
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    elif cur:
+        truncated = True
+
+    if lines and (truncated or draw.textlength(lines[-1], font=font) > max_width):
+        last = lines[-1].rstrip(" ,.;:-")
+        while last and draw.textlength(last + "…", font=font) > max_width:
+            last = last[:-1].rstrip(" ,.;:-")
+        lines[-1] = (last + "…") if last else "…"
+    return lines
 
 
-def _remove_linear_gradient(plane):
-    """Удаляет плавный линейный градиент освещения с участка кожи, чтобы тень сбоку не считалась дефектом тона."""
-    ph, pw = plane.shape
-    yy, xx = np.mgrid[0:ph, 0:pw]
-    x_norm = (xx - pw * 0.5) / max(1.0, float(pw))
-    y_norm = (yy - ph * 0.5) / max(1.0, float(ph))
-    a_mat = np.column_stack([np.ones(ph * pw), x_norm.ravel(), y_norm.ravel()])
-    b_vec = plane.ravel()
+def download_telegram_image_bytes(file_id):
+    finfo = bot.get_file(file_id)
+    if getattr(finfo, "file_size", 0) and finfo.file_size > MAX_IMAGE_FILE_SIZE:
+        raise ValueError("Файл превышает максимальный размер 15 МБ.")
+    data = bot.download_file(finfo.file_path)
+    if not data or len(data) > MAX_IMAGE_FILE_SIZE:
+        raise ValueError("Некорректный размер изображения.")
+    return data
+
+
+def preprocess_image_bytes(raw_bytes, max_side=1280):
+    with io.BytesIO(raw_bytes) as bio, Image.open(bio) as img_raw:
+        img = ImageOps.exif_transpose(img_raw)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        w, h = img.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            img = img.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+            w, h = img.size
+        with io.BytesIO() as out:
+            img.save(out, format="JPEG", quality=92, subsampling=0)
+            return out.getvalue(), (w, h)
+
+
+def _ensure_landmarker_model():
+    if os.path.isfile(FACE_LANDMARKER_MODEL_PATH) and os.path.getsize(FACE_LANDMARKER_MODEL_PATH) > 1_000_000:
+        return FACE_LANDMARKER_MODEL_PATH
+    tmp = FACE_LANDMARKER_MODEL_PATH + ".part"
     try:
-        coef, _, _, _ = np.linalg.lstsq(a_mat, b_vec, rcond=None)
-        fitted = (a_mat @ coef).reshape(ph, pw)
-        return plane - fitted + float(np.mean(plane))
-    except Exception:
-        return plane
-
-
-def analyze_skin_cv(rgb_np, pts_px):
-    """Объективный CV-анализ текстуры, тона и тёмных кругов под глазами с отсечкой шума камеры и градиента света."""
-    if np is None or rgb_np is None or len(pts_px) < 468:
-        return None
-
-    try:
-        face_w = float(np.linalg.norm(pts_px[454][:2] - pts_px[234][:2]))
-        face_h = float(np.linalg.norm(pts_px[152][:2] - pts_px[10][:2]))
-        if face_w < 95.0 or face_h < 110.0:
-            return None
-
-        # 1. Патчи щёк (верхне-средняя скуловая область — чистая от бороды и глаз)
-        lc_cx = float((pts_px[118][0] + pts_px[50][0] + pts_px[101][0]) / 3.0)
-        lc_cy = float((pts_px[118][1] + pts_px[50][1] + pts_px[101][1]) / 3.0)
-        rc_cx = float((pts_px[347][0] + pts_px[280][0] + pts_px[330][0]) / 3.0)
-        rc_cy = float((pts_px[347][1] + pts_px[280][1] + pts_px[330][1]) / 3.0)
-        patch_r = max(12.0, min(42.0, face_w * 0.115))
-
-        # 2. Патч центра лба
-        fh_cx = float(pts_px[151][0])
-        fh_cy = float((pts_px[10][1] * 0.42 + pts_px[151][1] * 0.58))
-        fh_hw = max(14.0, min(52.0, face_w * 0.16))
-        fh_hh = max(10.0, min(28.0, face_h * 0.065))
-
-        patches = []
-        for cx, cy, hw, hh in (
-            (lc_cx, lc_cy, patch_r, patch_r * 0.85),
-            (rc_cx, rc_cy, patch_r, patch_r * 0.85),
-            (fh_cx, fh_cy, fh_hw, fh_hh),
-        ):
-            p = _extract_patch(rgb_np, cx, cy, hw, hh)
-            if p is not None:
-                patches.append(p)
-
-        if len(patches) < 2:
-            return None
-
-        # Оцениваем освещённость и перепад света между щеками
-        cheek_lumas = []
-        noise_estimates = []
-        texture_excesses = []
-        blemish_ratios = []
-        tone_stds = []
-
-        for idx_p, patch in enumerate(patches):
-            r_ch = patch[:, :, 0]
-            g_ch = patch[:, :, 1]
-            b_ch = patch[:, :, 2]
-            luma = 0.299 * r_ch + 0.587 * g_ch + 0.114 * b_ch
-            mean_l = float(np.mean(luma))
-            if idx_p < 2:
-                cheek_lumas.append(mean_l)
-
-            # Пропускаем лоб, если он явно перекрыт тёмной чёлкой
-            if idx_p == 2 and cheek_lumas and mean_l < min(cheek_lumas) * 0.58:
-                continue
-
-            # Оценка высокочастотного шума камеры (лапласиан 3x3 на 1px)
-            if luma.shape[0] >= 5 and luma.shape[1] >= 5:
-                lap = (
-                    4.0 * luma[1:-1, 1:-1]
-                    - luma[:-2, 1:-1]
-                    - luma[2:, 1:-1]
-                    - luma[1:-1, :-2]
-                    - luma[1:-1, 2:]
-                )
-                sigma_noise = float(np.median(np.abs(lap))) / (0.6745 * math.sqrt(20.0))
-            else:
-                sigma_noise = 1.5
-            noise_estimates.append(sigma_noise)
-
-            # Биологический рельеф на среднем пространственном масштабе (поры, бугорки, акне)
-            sm_fine = _box_blur_2d(luma, 1)
-            sm_coarse = _box_blur_2d(luma, 4)
-            detail = sm_fine - sm_coarse
-            detail_std = float(np.std(detail))
-            # Вычитаем вклад шума матрицы
-            bio_texture = max(0.0, detail_std - sigma_noise * 0.58)
-            texture_excesses.append(bio_texture)
-
-            # Очаговые высыпания / постакне: локальные красные/тёмные пятна относительно медианы патча
-            redness = r_ch - 0.55 * g_ch - 0.45 * b_ch
-            red_detrend = _remove_linear_gradient(redness)
-            red_med = float(np.median(red_detrend))
-            luma_detrend = _remove_linear_gradient(luma)
-            luma_med = float(np.median(luma_detrend))
-
-            red_spots = (red_detrend - red_med) > max(8.5, sigma_noise * 1.9)
-            dark_spots = (luma_med - luma_detrend) > max(14.5, sigma_noise * 2.6)
-            spot_mask = red_spots | (dark_spots & ((red_detrend - red_med) > 3.5))
-            blemish_ratios.append(float(np.mean(spot_mask)) * 100.0)
-
-            # Однородность тона после удаления линейного градиента освещения
-            cb = 128.0 - 0.168736 * r_ch - 0.331264 * g_ch + 0.5 * b_ch
-            cr = 128.0 + 0.5 * r_ch - 0.418688 * g_ch - 0.081312 * b_ch
-            l_res = _remove_linear_gradient(sm_fine)
-            cb_res = _remove_linear_gradient(_box_blur_2d(cb, 2))
-            cr_res = _remove_linear_gradient(_box_blur_2d(cr, 2))
-
-            l_std = max(0.0, float(np.std(l_res)) - sigma_noise * 0.35)
-            c_std = math.hypot(float(np.std(cb_res)), float(np.std(cr_res)))
-            tone_stds.append(l_std * 0.45 + c_std * 1.45)
-
-        if not texture_excesses or not tone_stds:
-            return None
-
-        avg_luma = float(np.mean(cheek_lumas)) if cheek_lumas else 120.0
-        side_diff = abs(cheek_lumas[0] - cheek_lumas[1]) if len(cheek_lumas) == 2 else 0.0
-        avg_noise = float(np.mean(noise_estimates))
-        avg_bio_tex = float(np.mean(texture_excesses))
-        avg_blemish = float(np.mean(blemish_ratios))
-        avg_tone_std = float(np.mean(tone_stds))
-
-        # Уверенность CV-анализа зависит от разрешения лица, экспозиции и уровня шума
-        conf = 0.88
-        notes = []
-        if face_w < 170.0:
-            conf -= 0.22
-            notes.append("низкое разрешение")
-        if avg_luma < 52.0:
-            conf -= 0.35
-            notes.append("слабое освещение")
-        elif avg_luma > 228.0:
-            conf -= 0.30
-            notes.append("сильный пересвет")
-        if avg_noise > 5.5:
-            conf -= 0.22
-            notes.append("шум камеры отфильтрован")
-        if side_diff > 28.0:
-            conf -= 0.10
-            notes.append("боковой свет скомпенсирован")
-        if not notes:
-            notes.append("ровный свет")
-        confidence = round(max(0.20, min(0.92, conf)), 2)
-
-        # Перевод CV-метрик в честную шкалу 1.8..7.5
-        # Текстура: ровная чистая кожа ~ bio_tex 1.8..3.2, blemish < 1.2% -> 6.0..7.2
-        tex_penalty = max(0.0, avg_bio_tex - 1.6) * 0.42 + avg_blemish * 0.24
-        texture_score = round(max(1.8, min(7.4, 7.15 - tex_penalty)), 1)
-
-        # Тон: ровный пигмент ~ tone_std 3.2..5.5 -> 5.8..7.1
-        tone_penalty = max(0.0, avg_tone_std - 3.0) * 0.36 + avg_blemish * 0.12
-        tone_score = round(max(2.0, min(7.4, 7.15 - tone_penalty)), 1)
-
-        # 3. Анализ тёмных кругов: сравниваем подглазничную полосу строго с верхней щекой под ней
-        ue_drops = []
-        ue_tints = []
-        for eye_low_idx, cheek_hi_idx in ((145, 118), (374, 347)):
-            eye_y = float(pts_px[eye_low_idx][1])
-            chk_y = float(pts_px[cheek_hi_idx][1])
-            cx = float(pts_px[eye_low_idx][0])
-            dy = max(6.0, chk_y - eye_y)
-
-            ue_patch = _extract_patch(rgb_np, cx, eye_y + dy * 0.42, face_w * 0.065, max(5.0, dy * 0.24))
-            ref_patch = _extract_patch(rgb_np, cx, chk_y + dy * 0.25, face_w * 0.075, max(6.0, dy * 0.30))
-            if ue_patch is not None and ref_patch is not None:
-                ue_l = float(np.median(0.299 * ue_patch[:, :, 0] + 0.587 * ue_patch[:, :, 1] + 0.114 * ue_patch[:, :, 2]))
-                ref_l = float(np.median(0.299 * ref_patch[:, :, 0] + 0.587 * ref_patch[:, :, 1] + 0.114 * ref_patch[:, :, 2]))
-                if ref_l > 25.0:
-                    drop_pct = ((ref_l - ue_l) / ref_l) * 100.0
-                    ue_drops.append(drop_pct)
-                    # Сине-фиолетовый подтон под глазом относительно щеки
-                    ue_blue = float(np.median(ue_patch[:, :, 2] - ue_patch[:, :, 0]))
-                    ref_blue = float(np.median(ref_patch[:, :, 2] - ref_patch[:, :, 0]))
-                    ue_tints.append(max(0.0, ue_blue - ref_blue))
-
-        undereye_score = None
-        undereye_drop_pct = 0.0
-        if ue_drops:
-            # Берём более освещённую сторону (min drop), чтобы не штрафовать тень от носа/света
-            undereye_drop_pct = round(float(min(ue_drops) * 0.65 + np.mean(ue_drops) * 0.35), 1)
-            avg_tint = float(np.mean(ue_tints)) if ue_tints else 0.0
-            # Естественный перепад 3–5% — абсолютная норма
-            eff_drop = max(0.0, undereye_drop_pct - 4.0)
-            ue_pen = eff_drop * 0.145 + max(0.0, avg_tint - 3.0) * 0.09
-            undereye_score = round(max(2.0, min(7.4, 7.05 - ue_pen)), 1)
-
-        return {
-            "texture_score": texture_score,
-            "tone_score": tone_score,
-            "undereye_score": undereye_score,
-            "blemish_pct": round(avg_blemish, 1),
-            "undereye_drop_pct": undereye_drop_pct,
-            "confidence": confidence,
-            "lighting_note": ", ".join(notes),
-        }
+        os.makedirs(os.path.dirname(FACE_LANDMARKER_MODEL_PATH), exist_ok=True)
+        resp = requests.get(FACE_LANDMARKER_MODEL_URL, timeout=(15, 60), stream=True)
+        resp.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=131072):
+                if chunk:
+                    f.write(chunk)
+        if os.path.getsize(tmp) > 1_000_000:
+            os.replace(tmp, FACE_LANDMARKER_MODEL_PATH)
+            print(f"[MediaPipe] Модель загружена: {FACE_LANDMARKER_MODEL_PATH}")
+            return FACE_LANDMARKER_MODEL_PATH
     except Exception as e:
-        log_error(f"Ошибка analyze_skin_cv: {e}")
-        return None
+        log_error(f"Не удалось скачать face_landmarker.task: {e}")
+    finally:
+        if os.path.isfile(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return None
 
 
-def _classify_face_shape(face_h, bizygomatic, jaw_w, forehead_w, chin_w):
-    if bizygomatic <= 1e-5:
-        return "Овальное"
-    hw_ratio = face_h / bizygomatic
-    jaw_ratio = jaw_w / bizygomatic
-    fh_ratio = forehead_w / bizygomatic
-    chin_ratio = chin_w / bizygomatic
+def _get_mp_landmarker():
+    global _mp_landmarker, _mp_init_tried
+    with _mp_lock:
+        if _mp_landmarker is not None:
+            return _mp_landmarker
+        if _mp_init_tried:
+            return None
+        _mp_init_tried = True
+        if mp is None or np is None:
+            return None
+        model_path = _ensure_landmarker_model()
+        if not model_path:
+            return None
+        try:
+            BaseOptions = mp.tasks.BaseOptions
+            FaceLandmarker = mp.tasks.vision.FaceLandmarker
+            FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
+            VisionRunningMode = mp.tasks.vision.RunningMode
+            opts = FaceLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=model_path),
+                running_mode=VisionRunningMode.IMAGE,
+                num_faces=1,
+                min_face_detection_confidence=0.45,
+                min_face_presence_confidence=0.45,
+                min_tracking_confidence=0.45,
+            )
+            _mp_landmarker = FaceLandmarker.create_from_options(opts)
+            print("[MediaPipe] FaceLandmarker (500 точек) инициализирован.")
+            return _mp_landmarker
+        except Exception as e:
+            log_error(f"Ошибка инициализации MediaPipe FaceLandmarker: {e}")
+            return None
 
-    if hw_ratio >= 1.50:
-        return "Вытянутое" if jaw_ratio < 0.78 else "Прямоугольное"
+
+def is_mediapipe_available():
+    return _get_mp_landmarker() is not None
+
+
+def _build_500_points_2d(pts_478):
+    pts = list(pts_478)
+    if len(pts) < 468:
+        return pts
+
+    def p(idx):
+        return pts[idx]
+
+    glabella = p(168)
+    forehead_top = p(10)
+    up_dx = forehead_top[0] - glabella[0]
+    up_dy = forehead_top[1] - glabella[1]
+
+    brow_arc_indices = [54, 103, 67, 109, 10, 338, 297, 332, 284, 151]
+    for idx in brow_arc_indices:
+        bx, by = p(idx)
+        scale = 0.24 if idx != 151 else 0.42
+        pts.append((bx + up_dx * scale, by + up_dy * scale))
+
+    mid_forehead_pairs = [(54, 109), (103, 10), (67, 338), (109, 297), (338, 332), (297, 284)]
+    for a, b in mid_forehead_pairs:
+        ax, ay = p(a)
+        bx, by = p(b)
+        pts.append(((ax + bx) * 0.5 + up_dx * 0.12, (ay + by) * 0.5 + up_dy * 0.12))
+
+    extra_pairs = [(234, 172), (454, 397), (127, 132), (356, 361), (172, 152), (397, 152)]
+    for a, b in extra_pairs:
+        ax, ay = p(a)
+        bx, by = p(b)
+        pts.append(((ax + bx) * 0.5, (ay + by) * 0.5))
+
+    return pts[:500]
+
+
+def _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w):
+    hw_ratio = face_h / max(1e-5, cheek_w)
+    jaw_ratio = jaw_w / max(1e-5, cheek_w)
+    fore_ratio = forehead_w / max(1e-5, cheek_w)
+
+    if hw_ratio >= 1.48:
+        return "Прямоугольное" if jaw_ratio >= 0.80 else "Вытянутое"
     if hw_ratio <= 1.24:
-        return "Квадратное" if jaw_ratio >= 0.80 else "Круглое"
-    if fh_ratio < 0.78 and jaw_ratio < 0.76:
-        return "Ромбовидное"
-    if fh_ratio >= 0.85 and chin_ratio < 0.44 and jaw_ratio < 0.74:
+        return "Квадратное" if jaw_ratio >= 0.83 else "Круглое"
+    if fore_ratio >= 0.90 and jaw_ratio <= 0.74:
         return "Сердцевидное"
-    if jaw_ratio >= 0.82 and hw_ratio >= 1.34:
-        return "Прямоугольное"
-    if jaw_ratio >= 0.83:
+    if fore_ratio <= 0.82 and jaw_ratio <= 0.77:
+        return "Ромбовидное"
+    if jaw_ratio >= 0.85:
         return "Квадратное"
     return "Овальное"
 
 
-def analyze_face_geometry(image_bytes, gender="m"):
-    """Выполняет полный 500-точечный анализ геометрии, 18-парной 3D-симметрии и CV кожи."""
-    if not is_mediapipe_available() or np is None:
+def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
+    mid_indices = [10, 168, 6, 1, 2, 164, 0, 17, 152]
+    mid_x = float(np.median([aligned_pts[i][0] for i in mid_indices]))
+    scale = max(1e-5, float(cheek_w))
+
+    zone_pairs = {
+        "eyes": [(33, 263), (133, 362), (159, 386), (145, 374), (130, 359)],
+        "brows": [(70, 300), (105, 334), (107, 336), (46, 276)],
+        "nose_mouth": [(98, 327), (129, 358), (61, 291), (37, 267), (84, 314)],
+        "contour": [(234, 454), (132, 361), (172, 397), (149, 378)],
+    }
+
+    yaw_abs = abs(float(yaw_deg))
+    yaw_x_weight = 0.55 if yaw_abs > 7.0 else (0.75 if yaw_abs > 3.5 else 0.95)
+    yaw_relief = min(0.018, max(0.0, (yaw_abs - 2.5) * 0.0014))
+
+    zone_scores = {}
+    for zname, pairs in zone_pairs.items():
+        z_errs = []
+        for l_idx, r_idx in pairs:
+            lx, ly = aligned_pts[l_idx][0], aligned_pts[l_idx][1]
+            rx, ry = aligned_pts[r_idx][0], aligned_pts[r_idx][1]
+            dl = abs(mid_x - lx)
+            dr = abs(rx - mid_x)
+            err_x = abs(dl - dr) / scale * yaw_x_weight
+            err_y = abs(ly - ry) / scale * 1.18
+            err_total = max(0.0, math.hypot(err_x, err_y) - yaw_relief)
+            z_errs.append(err_total)
+        z_mean = float(np.mean(z_errs)) if z_errs else 0.03
+        z_pct = max(72.0, min(98.5, 100.0 - z_mean * 215.0))
+        zone_scores[zname] = round(z_pct, 1)
+
+    overall = (
+        zone_scores["eyes"] * 0.34
+        + zone_scores["brows"] * 0.18
+        + zone_scores["nose_mouth"] * 0.22
+        + zone_scores["contour"] * 0.26
+    )
+    overall = round(max(72.0, min(98.5, overall)), 1)
+    return overall, zone_scores
+
+
+def _box_blur_2d(arr, radius):
+    r = int(radius)
+    if r <= 0 or arr.size == 0:
+        return arr.astype(np.float32)
+    h, w = arr.shape[:2]
+    if h < 2 * r + 1 or w < 2 * r + 1:
+        return arr.astype(np.float32)
+
+    a = arr.astype(np.float32)
+    pad_x = np.pad(a, ((0, 0), (r, r)), mode="edge")
+    cs_x = np.cumsum(np.pad(pad_x, ((0, 0), (1, 0)), mode="constant"), axis=1)
+    blur_x = (cs_x[:, 2 * r + 1 :] - cs_x[:, : -(2 * r + 1)]) / float(2 * r + 1)
+
+    pad_y = np.pad(blur_x, ((r, r), (0, 0)), mode="edge")
+    cs_y = np.cumsum(np.pad(pad_y, ((1, 0), (0, 0)), mode="constant"), axis=0)
+    blur_xy = (cs_y[2 * r + 1 :, :] - cs_y[: -(2 * r + 1), :]) / float(2 * r + 1)
+    return blur_xy
+
+
+def _extract_patch(rgb_arr, cx, cy, half_w, half_h):
+    h, w = rgb_arr.shape[:2]
+    x0 = max(0, int(round(cx - half_w)))
+    y0 = max(0, int(round(cy - half_h)))
+    x1 = min(w, int(round(cx + half_w)))
+    y1 = min(h, int(round(cy + half_h)))
+    if (x1 - x0) < 10 or (y1 - y0) < 10:
         return None
+    return rgb_arr[y0:y1, x0:x1]
+
+
+def _analyze_skin_cv(rgb_arr, pts_px, cheek_w_px):
+    if np is None or rgb_arr is None or cheek_w_px < 95:
+        return None
+
     try:
-        with io.BytesIO(image_bytes) as bio, Image.open(bio) as img:
-            rgb_img = img.convert("RGB")
-            w, h = rgb_img.size
-            rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+        def pt(idx):
+            return pts_px[idx]
 
-        landmarks = _detect_raw_landmarks(rgb_np)
-        if not landmarks or len(landmarks) < 468:
+        l_cheek = ((pt(116)[0] + pt(50)[0] + pt(205)[0]) / 3.0, (pt(116)[1] + pt(50)[1] + pt(205)[1]) / 3.0)
+        r_cheek = ((pt(345)[0] + pt(280)[0] + pt(425)[0]) / 3.0, (pt(345)[1] + pt(280)[1] + pt(425)[1]) / 3.0)
+        forehead = (pt(151)[0], (pt(151)[1] + pt(9)[1]) * 0.5)
+
+        l_under = (pt(145)[0], pt(145)[1] + cheek_w_px * 0.075)
+        r_under = (pt(374)[0], pt(374)[1] + cheek_w_px * 0.075)
+        l_upper_chk = (pt(118)[0], pt(118)[1] + cheek_w_px * 0.095)
+        r_upper_chk = (pt(347)[0], pt(347)[1] + cheek_w_px * 0.095)
+
+        pw = max(12.0, cheek_w_px * 0.115)
+        ph = max(10.0, cheek_w_px * 0.085)
+
+        skin_patches = []
+        for cx, cy, sw, sh in (
+            (l_cheek[0], l_cheek[1], pw, ph),
+            (r_cheek[0], r_cheek[1], pw, ph),
+            (forehead[0], forehead[1], pw * 1.15, ph * 0.72),
+        ):
+            patch = _extract_patch(rgb_arr, cx, cy, sw, sh)
+            if patch is not None:
+                lum = 0.299 * patch[:, :, 0] + 0.587 * patch[:, :, 1] + 0.114 * patch[:, :, 2]
+                mean_l = float(np.mean(lum))
+                if 32.0 <= mean_l <= 238.0:
+                    skin_patches.append((patch, lum))
+
+        if not skin_patches:
             return None
 
-        pts_norm = np.array([[lm.x, lm.y, lm.z] for lm in landmarks], dtype=np.float64)
-        pts_px = np.column_stack([pts_norm[:, 0] * w, pts_norm[:, 1] * h, pts_norm[:, 2] * w])
+        bio_textures = []
+        tone_spreads = []
+        red_spikes = []
+        noise_levels = []
 
-        pose = _estimate_head_pose(pts_px)
-        # Если это явный профиль (>36° поворота), анфасную сетку не применяем
-        if abs(pose["yaw"]) > 36.0:
-            return None
+        for patch, lum in skin_patches:
+            r_ch = patch[:, :, 0].astype(np.float32)
+            g_ch = patch[:, :, 1].astype(np.float32)
+            b_ch = patch[:, :, 2].astype(np.float32)
 
-        aligned = _align_points_3d(pts_px, pose)
+            blur1 = _box_blur_2d(lum, 1)
+            blur3 = _box_blur_2d(lum, 3)
+            blur6 = _box_blur_2d(lum, 6)
 
-        # Ключевые анатомические расстояния на 3D-выровненном лице
-        def dist2d(i, j):
-            return float(np.linalg.norm(aligned[i][:2] - aligned[j][:2]))
+            hf_noise = float(np.std(lum - blur1))
+            mid_relief = float(np.std(blur1 - blur3))
+            blemish_relief = float(np.std(blur3 - blur6))
 
-        # Центры глаз (по радужке 468/473 или углам глаз)
-        if len(aligned) >= 474:
-            left_eye_c = aligned[468][:2]
-            right_eye_c = aligned[473][:2]
+            clean_relief = max(0.0, mid_relief - hf_noise * 0.42) + blemish_relief * 0.85
+            bio_textures.append(clean_relief)
+            noise_levels.append(hf_noise)
+
+            rgb_sum = np.maximum(1.0, r_ch + g_ch + b_ch)
+            rn = r_ch / rgb_sum
+            gn = g_ch / rgb_sum
+            rg_diff = rn - gn
+            rg_med = float(np.median(rg_diff))
+            rg_mad = float(np.median(np.abs(rg_diff - rg_med)))
+            red_outlier_pct = float(np.mean((rg_diff - rg_med) > 0.035))
+            tone_spreads.append(rg_mad)
+            red_spikes.append(red_outlier_pct)
+
+        avg_relief = float(np.mean(bio_textures))
+        avg_noise = float(np.mean(noise_levels))
+        avg_tone_mad = float(np.mean(tone_spreads))
+        avg_red_outliers = float(np.mean(red_spikes))
+
+        tex_score = 7.7 - max(0.0, avg_relief - 1.15) * 0.72 - avg_red_outliers * 4.5
+        tex_score = round(max(1.8, min(7.6, tex_score)), 1)
+
+        tone_score = 7.6 - max(0.0, avg_tone_mad - 0.0055) * 145.0 - avg_red_outliers * 6.0
+        tone_score = round(max(1.8, min(7.6, tone_score)), 1)
+
+        ue_w = max(10.0, cheek_w_px * 0.09)
+        ue_h = max(7.0, cheek_w_px * 0.045)
+        contrasts = []
+        blue_shifts = []
+        for (ux, uy), (cx, cy) in ((l_under, l_upper_chk), (r_under, r_upper_chk)):
+            p_ue = _extract_patch(rgb_arr, ux, uy, ue_w, ue_h)
+            p_ck = _extract_patch(rgb_arr, cx, cy, ue_w, ue_h)
+            if p_ue is None or p_ck is None:
+                continue
+            l_ue = float(np.mean(0.299 * p_ue[:, :, 0] + 0.587 * p_ue[:, :, 1] + 0.114 * p_ue[:, :, 2]))
+            l_ck = float(np.mean(0.299 * p_ck[:, :, 0] + 0.587 * p_ck[:, :, 1] + 0.114 * p_ck[:, :, 2]))
+            if l_ck < 35.0:
+                continue
+            rel_dark = max(0.0, (l_ck - l_ue) / max(40.0, l_ck))
+            contrasts.append(rel_dark)
+
+            b_ue = float(np.mean(p_ue[:, :, 2] / np.maximum(1.0, p_ue[:, :, 0] + p_ue[:, :, 1] + p_ue[:, :, 2])))
+            b_ck = float(np.mean(p_ck[:, :, 2] / np.maximum(1.0, p_ck[:, :, 0] + p_ck[:, :, 1] + p_ck[:, :, 2])))
+            blue_shifts.append(max(0.0, b_ue - b_ck))
+
+        if contrasts:
+            dark_val = min(contrasts) * 0.65 + float(np.mean(contrasts)) * 0.35
+            blue_val = float(np.mean(blue_shifts)) if blue_shifts else 0.0
+            circles_score = 7.4 - max(0.0, dark_val - 0.04) * 14.5 - blue_val * 22.0
+            circles_score = round(max(1.8, min(7.6, circles_score)), 1)
         else:
-            left_eye_c = 0.5 * (aligned[33][:2] + aligned[133][:2])
-            right_eye_c = 0.5 * (aligned[263][:2] + aligned[362][:2])
+            circles_score = 5.2
 
-        ipd = max(1.0, float(np.linalg.norm(right_eye_c - left_eye_c)))
-        eye_y = 0.5 * (float(left_eye_c[1]) + float(right_eye_c[1]))
+        high_noise = avg_noise > 6.5
+        possible_blur = avg_relief < 0.75 and avg_noise < 1.2
 
-        # Верхняя губа, нос, подбородок, брови
-        upper_lip_top_y = float(aligned[0][1])
-        upper_lip_bot_y = float(aligned[13][1])
-        lower_lip_bot_y = float(aligned[17][1])
-        nose_base_y = float(aligned[2][1])
-        brow_mid_y = float(0.5 * (aligned[105][1] + aligned[334][1]))
-        chin_y = float(aligned[152][1])
-        top_lm_y = float(aligned[10][1])
+        return {
+            "texture_score": tex_score,
+            "tone_score": tone_score,
+            "circles_score": circles_score,
+            "avg_relief": round(avg_relief, 2),
+            "avg_noise": round(avg_noise, 2),
+            "red_outliers_pct": round(avg_red_outliers * 100.0, 1),
+            "high_noise": high_noise,
+            "possible_blur": possible_blur,
+        }
+    except Exception as e:
+        log_error(f"_analyze_skin_cv: {e}")
+        return None
 
-        midface_h = max(1.0, upper_lip_top_y - eye_y)
-        midface_ratio = ipd / midface_h
 
-        bizygomatic = max(1.0, dist2d(234, 454))
-        upper_face_h = max(1.0, upper_lip_top_y - brow_mid_y)
-        fwhr = bizygomatic / upper_face_h
+def analyze_face_geometry(image_bytes, gender="m"):
+    landmarker = _get_mp_landmarker()
+    if landmarker is None or np is None:
+        return None
 
-        # Кантальный тилт (средний угол от внутреннего угла к наружному)
-        # На фото левый глаз человека справа или слева в зависимости от зеркалирования;
-        # MediaPipe: 33 — левый наружный (обычно меньший x), 133 — левый внутренний;
-        # 362 — правый внутренний, 263 — правый наружный (больший x).
-        l_in, l_out = aligned[133][:2], aligned[33][:2]
-        r_in, r_out = aligned[362][:2], aligned[263][:2]
-        # Положительный тилт = наружный угол ВЫШЕ внутреннего (y меньше)
-        tilt_l = math.degrees(math.atan2(float(l_in[1] - l_out[1]), max(1.0, abs(float(l_out[0] - l_in[0])))))
-        tilt_r = math.degrees(math.atan2(float(r_in[1] - r_out[1]), max(1.0, abs(float(r_out[0] - r_in[0])))))
-        canthal_tilt = 0.5 * (tilt_l + tilt_r)
+    try:
+        with io.BytesIO(image_bytes) as bio, Image.open(bio) as pil_img:
+            rgb_img = pil_img.convert("RGB")
+            w, h = rgb_img.size
+            rgb_arr = np.asarray(rgb_img, dtype=np.uint8)
 
-        esr = ipd / bizygomatic
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_arr)
+        result = landmarker.detect(mp_img)
+        if not result or not result.face_landmarks:
+            return None
 
-        philtrum_h = max(1.0, upper_lip_top_y - nose_base_y)
-        chin_h = max(1.0, chin_y - lower_lip_bot_y)
+        lms = result.face_landmarks[0]
+        if len(lms) < 468:
+            return None
+
+        pts_px = [(lm.x * w, lm.y * h) for lm in lms]
+        pts_norm = [(lm.x, lm.y) for lm in lms]
+
+        l_eye_out = pts_px[33]
+        r_eye_out = pts_px[263]
+        dx_eye = r_eye_out[0] - l_eye_out[0]
+        dy_eye = r_eye_out[1] - l_eye_out[1]
+        roll_rad = math.atan2(dy_eye, dx_eye)
+        roll_deg = math.degrees(roll_rad)
+
+        cx = (l_eye_out[0] + r_eye_out[0]) * 0.5
+        cy = (l_eye_out[1] + r_eye_out[1]) * 0.5
+        cos_r = math.cos(-roll_rad)
+        sin_r = math.sin(-roll_rad)
+        aligned = []
+        for x, y in pts_px:
+            rx = (x - cx) * cos_r - (y - cy) * sin_r
+            ry = (x - cx) * sin_r + (y - cy) * cos_r
+            aligned.append((rx, ry))
+
+        def ap(idx):
+            return aligned[idx]
+
+        def dist2d(a, b):
+            return math.hypot(a[0] - b[0], a[1] - b[1])
+
+        cheek_w = abs(ap(454)[0] - ap(234)[0])
+        if cheek_w < 30.0:
+            return None
+
+        d_l = max(1.0, abs(ap(1)[0] - ap(234)[0]))
+        d_r = max(1.0, abs(ap(454)[0] - ap(1)[0]))
+        yaw_ratio = (d_r - d_l) / (d_r + d_l)
+        yaw_deg = max(-45.0, min(45.0, yaw_ratio * 58.0))
+
+        eye_y = (ap(33)[1] + ap(263)[1]) * 0.5
+        mouth_y = (ap(13)[1] + ap(14)[1]) * 0.5
+        nose_rel = (ap(1)[1] - eye_y) / max(1.0, mouth_y - eye_y)
+        pitch_deg = max(-35.0, min(35.0, (0.58 - nose_rel) * 55.0))
+
+        yaw_comp = 1.0 / max(0.84, math.cos(math.radians(min(28.0, abs(yaw_deg)))))
+
+        interpupil = dist2d(
+            ((ap(33)[0] + ap(133)[0]) * 0.5, (ap(33)[1] + ap(133)[1]) * 0.5),
+            ((ap(362)[0] + ap(263)[0]) * 0.5, (ap(362)[1] + ap(263)[1]) * 0.5),
+        )
+        pupil_y = (ap(33)[1] + ap(133)[1] + ap(362)[1] + ap(263)[1]) * 0.25
+        upper_lip_top_y = ap(0)[1]
+        midface_h = max(1.0, upper_lip_top_y - pupil_y)
+        midface_ratio = interpupil / midface_h
+
+        brow_y = (ap(105)[1] + ap(334)[1]) * 0.5
+        fwhr = (cheek_w * yaw_comp) / max(1.0, upper_lip_top_y - brow_y)
+
+        lt_deg = math.degrees(math.atan2(ap(133)[1] - ap(33)[1], max(1.0, ap(133)[0] - ap(33)[0])))
+        rt_deg = math.degrees(math.atan2(ap(362)[1] - ap(263)[1], max(1.0, ap(263)[0] - ap(362)[0])))
+        canthal_tilt = (lt_deg + rt_deg) * 0.5
+
+        esr = interpupil / max(1.0, cheek_w)
+
+        philtrum_h = max(1.0, ap(0)[1] - ap(2)[1])
+        chin_h = max(1.0, ap(152)[1] - ap(17)[1])
         chin_philtrum = chin_h / philtrum_h
 
-        mid_third = max(1.0, nose_base_y - brow_mid_y)
-        lower_third = max(1.0, chin_y - nose_base_y)
+        mid_third = max(1.0, ap(2)[1] - ap(168)[1])
+        lower_third = max(1.0, ap(152)[1] - ap(2)[1])
         mid_to_lower = mid_third / lower_third
 
-        # Оценка верхней трети (с учётом смещения линии роста волос над точкой 10)
-        raw_face_h = max(1.0, chin_y - top_lm_y)
-        est_hairline_y = top_lm_y - raw_face_h * 0.14
-        upper_third = max(1.0, brow_mid_y - est_hairline_y)
+        upper_third = max(1.0, (ap(168)[1] - ap(10)[1]) * 1.24)
         upper_to_mid = upper_third / mid_third
 
-        intercanthal = max(1.0, dist2d(133, 362))
-        nose_w = max(1.0, dist2d(48, 278))
-        mouth_w = max(1.0, dist2d(61, 291))
-        nose_intercanthal = nose_w / intercanthal
+        nose_w = abs(ap(358)[0] - ap(129)[0])
+        intercanthal_w = max(1.0, abs(ap(362)[0] - ap(133)[0]))
+        nose_intercanthal = nose_w / intercanthal_w
+
+        mouth_w = max(1.0, abs(ap(291)[0] - ap(61)[0]))
         nose_mouth = nose_w / mouth_w
 
-        lip_h = max(1.0, lower_lip_bot_y - upper_lip_top_y)
+        lip_h = max(1.0, ap(17)[1] - ap(0)[1])
         lip_fullness = lip_h / mouth_w
 
-        eye_open_l = max(1.0, abs(float(aligned[145][1] - aligned[159][1])))
-        eye_open_r = max(1.0, abs(float(aligned[374][1] - aligned[386][1])))
-        eye_w_avg = 0.5 * (dist2d(33, 133) + dist2d(263, 362))
-        brow_gap_l = max(0.0, float(aligned[159][1] - aligned[105][1]))
-        brow_gap_r = max(0.0, float(aligned[386][1] - aligned[334][1]))
-        brow_to_eye = (0.5 * (brow_gap_l + brow_gap_r)) / max(1.0, eye_w_avg)
+        brow_gap = max(
+            0.5,
+            ((ap(159)[1] - ap(105)[1]) + (ap(386)[1] - ap(334)[1])) * 0.5,
+        )
+        brow_to_eye = brow_gap / max(1.0, cheek_w * 0.22)
 
-        jaw_w = max(1.0, dist2d(172, 397))
-        forehead_w = max(1.0, dist2d(54, 284))
-        chin_w = max(1.0, dist2d(148, 377))
-        jaw_to_cheek = jaw_w / bizygomatic
-
-        full_face_h = max(1.0, chin_y - est_hairline_y)
-        face_shape = _classify_face_shape(full_face_h, bizygomatic, jaw_w, forehead_w, chin_w)
+        jaw_w = abs(ap(397)[0] - ap(172)[0])
+        forehead_w = abs(ap(284)[0] - ap(54)[0])
+        jaw_to_cheek = jaw_w / max(1.0, cheek_w)
+        face_h = max(1.0, (ap(152)[1] - ap(10)[1]) * 1.12)
+        face_shape = _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w)
 
         raw_values = {
             "midface_ratio": midface_ratio,
@@ -3484,21 +3464,19 @@ def analyze_face_geometry(image_bytes, gender="m"):
             "brow_to_eye": brow_to_eye,
         }
         metrics = evaluate_mediapipe_metrics(raw_values, gender=gender)
-        sym_pct, sym_status, sym_tone, sym_zones = _compute_18pair_symmetry(aligned, pose)
-
-        prop_score = compute_geometry_biometric_score(
+        symmetry_pct, sym_zones = _compute_18pair_symmetry(aligned, cheek_w, yaw_deg)
+        bio_score = compute_geometry_biometric_score(
             metrics,
-            sym_pct,
+            symmetry_pct,
             jaw_to_cheek=jaw_to_cheek,
             upper_to_mid=upper_to_mid,
             gender=gender,
         )
+        skin_cv = _analyze_skin_cv(rgb_arr, pts_px, cheek_w)
 
-        skin_cv = analyze_skin_cv(rgb_np, pts_px)
-        mesh_pts = _build_500_mesh_points(pts_norm)
-
-        xs = [p[0] for p in mesh_pts]
-        ys = [p[1] for p in mesh_pts]
+        pts_500_norm = _build_500_points_2d(pts_norm)
+        xs = [p[0] for p in pts_500_norm]
+        ys = [p[1] for p in pts_500_norm]
         face_bbox = (
             max(0.0, min(xs)),
             max(0.0, min(ys)),
@@ -3508,337 +3486,435 @@ def analyze_face_geometry(image_bytes, gender="m"):
 
         return {
             "source": "mediapipe",
-            "points_count": len(mesh_pts),
+            "points_count": len(pts_500_norm),
             "metrics": metrics,
-            "symmetry_pct": sym_pct,
-            "symmetry_status": sym_status,
-            "symmetry_tone": sym_tone,
+            "symmetry_pct": symmetry_pct,
             "symmetry_zones": sym_zones,
             "face_shape": face_shape,
             "jaw_to_cheek": round(jaw_to_cheek, 3),
             "upper_to_mid": round(upper_to_mid, 3),
-            "prop_score": prop_score,
+            "bio_score": bio_score,
+            "yaw_deg": round(yaw_deg, 1),
+            "pitch_deg": round(pitch_deg, 1),
+            "roll_deg": round(roll_deg, 1),
             "skin_cv": skin_cv,
-            "pose": {k: round(v, 1) for k, v in pose.items()},
             "face_bbox": face_bbox,
-            "mesh_pts": mesh_pts,
+            "pts_500_norm": pts_500_norm,
         }
     except Exception as e:
-        log_error(f"Ошибка analyze_face_geometry: {e}")
+        log_error(f"analyze_face_geometry: {e}")
         return None
 
 
 def format_geometry_for_prompt(geom):
-    if not geom or geom.get("source") != "mediapipe":
+    if not geom:
         return ""
-    pts_cnt = geom.get("points_count", 500)
     lines = [
-        f"ТОЧНЫЕ ГЕОМЕТРИЧЕСКИЕ ЗАМЕРЫ (MediaPipe {pts_cnt} точек, 3D-выравнивание с охватом лба и челюсти):"
+        f"ОБЪЕКТИВНЫЕ 3D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ (используй как фундамент, не выдумывай другие цифры):",
+        f"- Форма лица: {geom.get('face_shape', 'Овальное')}",
+        f"- Поза головы: поворот yaw {geom.get('yaw_deg', 0):+.1f}°, наклон pitch {geom.get('pitch_deg', 0):+.1f}°",
+        f"- 18-парная 3D-симметрия: {geom.get('symmetry_pct', 90.0):.1f}%",
     ]
-    for m in geom.get("metrics") or []:
-        lines.append(f"- {m['name']}: {m['display']} ({m['norm']}) -> [{m['status']}]")
-    if geom.get("upper_to_mid") is not None:
-        lines.append(f"- Верхняя треть (лоб) к средней трети: {geom['upper_to_mid']:.3f} (норма 0.90–1.10)")
-    if geom.get("jaw_to_cheek") is not None:
-        lines.append(f"- Бигониальный индекс (челюсть к скулам): {geom['jaw_to_cheek']:.3f}")
-    lines.append(
-        f"- Выровненная 18-парная 3D-симметрия по всему лицу: "
-        f"{geom['symmetry_pct']:.1f}% [{geom.get('symmetry_status', '')}]"
-    )
     sz = geom.get("symmetry_zones") or {}
     if sz:
         lines.append(
-            f"  (глаза: {sz.get('eyes', 0):.0f}%, брови: {sz.get('brows', 0):.0f}%, "
-            f"нос/рот: {sz.get('midface', 0):.0f}%, контур скул и челюсти: {sz.get('contour', 0):.0f}%)"
+            f"  (глаза {sz.get('eyes', 90):.0f}%, брови {sz.get('brows', 90):.0f}%, "
+            f"нос/рот {sz.get('nose_mouth', 90):.0f}%, контур {sz.get('contour', 90):.0f}%)"
         )
-    lines.append(f"- Форма лица: {geom.get('face_shape', '')}")
-    if geom.get("prop_score") is not None:
-        lines.append(f"- Объективный индекс 2D-пропорций по {pts_cnt} точкам: {geom['prop_score']:.1f}/8")
-    scv = geom.get("skin_cv")
-    if scv:
-        ue_str = (
-            f"{scv['undereye_score']:.1f}/8 (перепад яркости {scv['undereye_drop_pct']:+.1f}%)"
-            if scv.get("undereye_score") is not None
-            else "визуально"
-        )
+    if geom.get("bio_score") is not None:
+        lines.append(f"- Биометрический индекс 2D-пропорций: {geom['bio_score']:.1f}/8")
+    if geom.get("jaw_to_cheek") is not None:
+        lines.append(f"- Ширина челюсти к скулам: {geom['jaw_to_cheek']:.3f}")
+    if geom.get("upper_to_mid") is not None:
+        lines.append(f"- Верхняя треть (лоб) к средней: {geom['upper_to_mid']:.3f}")
+
+    for m in geom.get("metrics") or []:
+        lines.append(f"  • {m['name']}: {m['display']} ({m['norm']}) → {m['status']}")
+
+    skin_cv = geom.get("skin_cv")
+    if skin_cv:
+        note = ""
+        if skin_cv.get("high_noise"):
+            note = " [высокий шум камеры — НЕ штрафуй за зернистость]"
+        elif skin_cv.get("possible_blur"):
+            note = " [возможен бьюти-фильтр/размытие — не завышай искусственно]"
         lines.append(
-            f"- Объективный CV-анализ кожи (уверенность {int(scv['confidence'] * 100)}%, {scv['lighting_note']}): "
-            f"текстура ~{scv['texture_score']:.1f}/8 (очаги/неровности {scv['blemish_pct']:.1f}%), "
-            f"тон ~{scv['tone_score']:.1f}/8, тёмные круги ~{ue_str}"
+            f"- CV-анализ кожи (с фильтрацией шума и боковой тени): "
+            f"текстура ~{skin_cv['texture_score']:.1f}/8, "
+            f"тон ~{skin_cv['tone_score']:.1f}/8, "
+            f"подглазничная зона ~{skin_cv['circles_score']:.1f}/8{note}"
         )
-    if geom.get("pose"):
-        p = geom["pose"]
-        lines.append(
-            f"- Поворот головы на фото (скомпенсирован в замерах): "
-            f"yaw {p['yaw']:+.1f}°, pitch {p['pitch']:+.1f}°, roll {p['roll']:+.1f}°"
-        )
-    lines.append(
-        "ВАЖНОЕ ПРАВИЛО ОЦЕНКИ (В ОБЕ СТОРОНЫ): "
-        "1) НЕ завышай обычные лица: ровные 2D-цифры и чистая кожа БЕЗ реального 3D-рельефа скул, глубокой посадки глаз и чёткой челюсти — это 3.6–4.9, не 5.5+. "
-        "2) НЕ занижай сильную анатомию: если на фото реально выраженная 3D-костная структура (высокие острые скулы, глубокие hunter/модельные глаза, чёткий угол челюсти, сильная гармония), "
-        "ЧЕСТНО ставь 6.3–7.8, опираясь на анатомию и замеры 500 точек."
-    )
     return "\n".join(lines)
 
 
-def _tone_by_status(status):
-    s = (status or "").lower()
-    if "идеал" in s and "далеко" not in s:
-        return "green"
-    if "норм" in s:
-        return "blue"
-    if "рост" in s:
-        return "amber"
-    return "red"
-
-
-def extract_visual_geometry(raw_part1, gender="m"):
-    """Извлекает визуальные пропорции из ответа Gemini, если MediaPipe не смог построить сетку."""
-    if not raw_part1:
+def extract_visual_geometry(text, gender="m"):
+    if not text:
         return None
     specs = get_visual_prop_specs(gender)
-    metrics = []
-    for name, norm_label in specs:
-        m = re.search(
-            rf"(?im)^PROP\s*\|\s*{re.escape(name)}\s*\|\s*(.+)$",
-            raw_part1,
-        )
-        if m:
-            st = re.sub(r"[\[\]]", "", m.group(1)).strip()
-            if st:
-                metrics.append(
-                    {
-                        "name": name,
-                        "norm": norm_label,
-                        "value": None,
-                        "display": "",
-                        "status": st[:20],
-                        "tone": _tone_by_status(st),
-                    }
-                )
+    status_tone = {
+        "идеал": ("Идеал", "green"),
+        "близко к идеалу": ("Близко к идеалу", "green"),
+        "в норме": ("В норме", "blue"),
+        "зона роста": ("Зона роста", "amber"),
+        "далеко от идеала": ("Далеко от идеала", "red"),
+    }
 
-    m_shape = re.search(r"(?im)^Форма\s+лица[:\s]+([А-Яа-яЁё\-]+)", raw_part1)
+    m_shape = re.search(r"(?im)^Форма\s+лица[:\s]+([А-Яа-яЁё\-]+)", text)
     face_shape = m_shape.group(1).strip().capitalize() if m_shape else ""
 
-    m_sym = re.search(r"(?im)^Симметрия[:\s]+(\d{2}(?:[.,]\d+)?)\s*%", raw_part1)
+    m_sym = re.search(r"(?im)^Симметрия[:\s]+(\d{2}(?:[.,]\d+)?)\s*%", text)
     sym_pct = None
     if m_sym:
         try:
-            sym_pct = max(70.0, min(98.0, float(m_sym.group(1).replace(",", "."))))
+            sym_pct = round(max(70.0, min(97.0, float(m_sym.group(1).replace(",", ".")))), 1)
         except ValueError:
             sym_pct = None
 
-    if not metrics and sym_pct is None and not face_shape:
-        return None
+    found_props = {}
+    for m in re.finditer(r"(?im)^PROP\|([^|\n]+)\|([^\n]+)$", text):
+        pname = m.group(1).strip().lower()
+        pstat_raw = m.group(2).strip().lower()
+        for k_st, (canon_st, tone) in status_tone.items():
+            if k_st in pstat_raw:
+                found_props[pname] = (canon_st, tone)
+                break
 
-    sym_pct = sym_pct if sym_pct is not None else 89.0
-    if sym_pct >= 94.0:
-        sym_status, sym_tone = "Идеал", "green"
-    elif sym_pct >= 88.0:
-        sym_status, sym_tone = "В норме", "blue"
-    else:
-        sym_status, sym_tone = "Зона роста", "amber"
+    metrics = []
+    for name, norm_label in specs:
+        canon_st, tone = found_props.get(name.lower(), ("В норме", "blue"))
+        metrics.append(
+            {
+                "name": name,
+                "norm": norm_label,
+                "value": None,
+                "display": "",
+                "status": canon_st,
+                "tone": tone,
+            }
+        )
+
+    if not face_shape and sym_pct is None and not found_props:
+        return None
 
     return {
         "source": "visual",
         "points_count": 0,
         "metrics": metrics,
-        "symmetry_pct": round(sym_pct, 1),
-        "symmetry_status": sym_status,
-        "symmetry_tone": sym_tone,
+        "symmetry_pct": sym_pct,
         "symmetry_zones": {},
         "face_shape": face_shape,
-        "prop_score": None,
+        "bio_score": None,
         "skin_cv": None,
         "face_bbox": None,
-        "mesh_pts": None,
+        "pts_500_norm": None,
     }
 
 
-def _find_font_path(bold=False):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-            "C:/Windows/Fonts/arialbd.ttf",
-            "C:/Windows/Fonts/segoeuib.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "C:/Windows/Fonts/arial.ttf",
-            "C:/Windows/Fonts/segoeui.ttf",
-        ]
-    )
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+def _get_gemini_session():
+    sess = getattr(_gemini_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _gemini_local.session = sess
+    return sess
 
 
-def get_font(size, bold=False):
-    key = (int(size), bool(bold))
-    with _font_lock:
-        if key in _font_cache:
-            return _font_cache[key]
-        path = _find_font_path(bold=bold)
+def _pick_gemini_candidates():
+    global _key_index
+    models = get_active_models()
+    now = time.time()
+    candidates = []
+    with _key_lock:
+        n_keys = len(API_KEYS)
+        if n_keys == 0:
+            return []
+        start_idx = _key_index % n_keys
+        _key_index = (_key_index + 1) % n_keys
+        ordered_keys = [API_KEYS[(start_idx + i) % n_keys] for i in range(n_keys)]
+
+        for model in models:
+            if _model_blocked_until.get(model, 0) > now:
+                continue
+            for key in ordered_keys:
+                if _key_blocked_until.get(key, 0) > now:
+                    continue
+                if _pair_blocked_until.get((key, model), 0) > now:
+                    continue
+                candidates.append((key, model))
+
+        if not candidates:
+            for model in models:
+                for key in ordered_keys:
+                    candidates.append((key, model))
+    return candidates
+
+
+def _gemini_request(parts, temperature=0.0, max_tokens=2200):
+    candidates = _pick_gemini_candidates()
+    if not candidates:
+        return None, "Не настроены API-ключи Gemini."
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": float(temperature),
+            "topP": 0.9,
+            "maxOutputTokens": int(max_tokens),
+        },
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_ONLY_HIGH"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+        ],
+    }
+
+    last_err = "Не удалось получить ответ от ИИ."
+    sess = _get_gemini_session()
+
+    for api_key, model in candidates[: max(6, len(candidates))]:
+        url = f"{GEMINI_BASE_URL}/v1beta/models/{model}:generateContent?key={api_key}"
         try:
-            font = ImageFont.truetype(path, size=int(size)) if path else ImageFont.load_default(size=int(size))
-        except Exception:
-            font = ImageFont.load_default()
-        _font_cache[key] = font
-        return font
+            resp = sess.post(url, json=payload, timeout=(12, 55))
+            status = resp.status_code
+
+            if status == 429:
+                with _key_lock:
+                    _pair_blocked_until[(api_key, model)] = time.time() + 45
+                last_err = "Лимит запросов ИИ (429), пробую резервный ключ..."
+                continue
+
+            if status in (401, 403):
+                with _key_lock:
+                    _key_blocked_until[api_key] = time.time() + 600
+                last_err = f"Ключ отклонён (HTTP {status})."
+                continue
+
+            if status == 404:
+                with _key_lock:
+                    _model_blocked_until[model] = time.time() + 600
+                last_err = f"Модель {model} недоступна (404)."
+                continue
+
+            if status >= 500:
+                with _key_lock:
+                    _pair_blocked_until[(api_key, model)] = time.time() + 20
+                last_err = f"Временная ошибка сервера ИИ (HTTP {status})."
+                continue
+
+            data = resp.json()
+            cands = data.get("candidates") or []
+            if not cands:
+                block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                if block_reason:
+                    return None, "Изображение отклонено фильтром безопасности. Пришли обычное портретное фото."
+                last_err = "Пустой ответ от ИИ."
+                continue
+
+            cand0 = cands[0]
+            parts_out = ((cand0.get("content") or {}).get("parts")) or []
+            text_chunks = [p.get("text", "") for p in parts_out if isinstance(p, dict) and p.get("text")]
+            full_out = "\n".join(text_chunks).strip()
+            if full_out:
+                return full_out, None
+            last_err = f"Пустой текст ответа ({cand0.get('finishReason', 'unknown')})."
+        except requests.exceptions.Timeout:
+            with _key_lock:
+                _pair_blocked_until[(api_key, model)] = time.time() + 15
+            last_err = "Превышено время ожидания ответа ИИ."
+        except Exception as exc:
+            last_err = f"Ошибка соединения с ИИ: {type(exc).__name__}"
+
+    return None, last_err
 
 
-def _draw_mesh_on_portrait(img_rgba, mesh_pts_crop):
-    """Рисует аккуратную полупрозрачную биометрическую сетку 500 точек поверх портрета."""
-    if not mesh_pts_crop or len(mesh_pts_crop) < 468:
-        return img_rgba
-    overlay = Image.new("RGBA", img_rgba.size, (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
-
-    # Основные анатомические контуры для красивой и читаемой сетки
-    contours = [
-        # Овал лица и челюсти
-        [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
-         148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
-        # Линия роста волос (синтетические точки 478..486)
-        [478, 479, 480, 481, 482, 483, 484, 485, 486],
-        # Срединный пояс лба (487..495)
-        [487, 488, 489, 490, 491, 492, 493, 494, 495],
-        # Левая и правая бровь
-        [70, 63, 105, 66, 107],
-        [300, 293, 334, 296, 336],
-        # Глаза
-        [33, 160, 159, 158, 133, 153, 145, 144, 33],
-        [263, 387, 386, 385, 362, 380, 374, 373, 263],
-        # Нос и центральная ось
-        [482, 10, 151, 9, 168, 6, 197, 195, 5, 4, 1, 2, 164, 0, 17, 152],
-        [48, 64, 2, 294, 278],
-        # Губы
-        [61, 40, 37, 0, 267, 270, 291, 321, 314, 17, 84, 91, 61],
-        # Зигоматические и поперечные ребра
-        [234, 116, 101, 2, 330, 345, 454],
-        [172, 135, 61, 291, 364, 397],
-        [54, 478],
-        [284, 486],
-        [103, 479],
-        [332, 485],
-        [67, 480],
-        [297, 484],
-        [109, 481],
-        [338, 483],
+def call_gemini_vision(image_bytes, prompt, temperature=0.0, max_tokens=2200):
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    parts = [
+        {"text": prompt},
+        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
     ]
-    n = len(mesh_pts_crop)
-    line_col = (147, 197, 253, 88)
-    for seq in contours:
-        pts = [mesh_pts_crop[i] for i in seq if i < n]
-        if len(pts) >= 2:
-            od.line(pts, fill=line_col, width=1)
-
-    # Рисуем 500 биометрических точек (опорные чуть ярче)
-    key_nodes = {10, 152, 234, 454, 172, 397, 33, 133, 263, 362, 1, 2, 48, 278, 61, 291, 105, 334, 482}
-    for idx, (px, py) in enumerate(mesh_pts_crop):
-        if idx in key_nodes:
-            od.ellipse((px - 2.0, py - 2.0, px + 2.0, py + 2.0), fill=(224, 242, 254, 215))
-        elif idx % 2 == 0 or idx >= 478:
-            od.ellipse((px - 1.1, py - 1.1, px + 1.1, py + 1.1), fill=(191, 219, 254, 135))
-
-    return Image.alpha_composite(img_rgba, overlay)
+    return _gemini_request(parts, temperature=temperature, max_tokens=max_tokens)
 
 
-def crop_portrait_with_mesh(image_bytes, size, geom=None):
-    """Обрезает квадратный портрет по центру лица и накладывает 500-точечную сетку."""
-    with io.BytesIO(image_bytes) as bio, Image.open(bio) as src:
-        img = src.convert("RGBA")
-        w, h = img.size
-
-        bbox = (geom or {}).get("face_bbox")
-        if bbox:
-            x0, y0, x1, y1 = bbox
-            fcx = (x0 + x1) * 0.5 * w
-            fcy = (y0 + y1) * 0.49 * h
-            fw = (x1 - x0) * w
-            fh = (y1 - y0) * h
-            side = min(w, h, max(fw * 1.95, fh * 1.68, min(w, h) * 0.55))
-        else:
-            side = min(w, h)
-            fcx, fcy = w * 0.5, h * 0.44
-
-        left = max(0.0, min(w - side, fcx - side * 0.5))
-        top = max(0.0, min(h - side, fcy - side * 0.47))
-        box = (int(left), int(top), int(left + side), int(top + side))
-        cropped = img.crop(box).resize((size, size), Image.Resampling.LANCZOS)
-
-        mesh_pts = (geom or {}).get("mesh_pts")
-        if mesh_pts:
-            scale_x = size / max(1.0, float(box[2] - box[0]))
-            scale_y = size / max(1.0, float(box[3] - box[1]))
-            mapped = [((px * w - box[0]) * scale_x, (py * h - box[1]) * scale_y) for px, py in mesh_pts]
-            cropped = _draw_mesh_on_portrait(cropped, mapped)
-
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size, size), radius=18, fill=255)
-        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        out.paste(cropped, (0, 0), mask)
-        return out
+def call_gemini_text(prompt, temperature=0.35, max_tokens=1800):
+    parts = [{"text": prompt}]
+    return _gemini_request(parts, temperature=temperature, max_tokens=max_tokens)
 
 
-def _pill_card(draw, x, y, w, h, text, font, bg, border, fg):
-    draw.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=bg, outline=border, width=1)
-    bb = draw.textbbox((0, 0), text, font=font)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    draw.text((x + (w - tw) / 2.0, y + (h - th) / 2.0 - bb[1]), text, font=font, fill=fg)
+def clean_ai_text(text):
+    if not text:
+        return ""
+    s = str(text)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_]+)__", r"\1", s)
+    s = re.sub(r"(?m)^\s*#{1,6}\s*", "", s)
+    s = s.replace("`", "")
+    s = re.sub(r"(?m)^\s*[-*]\s+", "• ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
 
 
-def _tone_palette(tone):
-    if tone == "green":
-        return (13, 52, 41, 255), (22, 92, 68, 255), (52, 211, 153, 255)
-    if tone == "amber":
-        return (56, 40, 16, 255), (104, 72, 24, 255), (251, 191, 36, 255)
-    if tone == "red":
-        return (62, 22, 30, 255), (118, 38, 52, 255), (251, 113, 133, 255)
-    return (19, 36, 66, 255), (36, 68, 122, 255), (96, 165, 250, 255)
+def _format_full_breakdown(part2, geom=None):
+    cleaned = clean_ai_text(part2)
+    parts = []
+    if cleaned:
+        parts.append(cleaned)
+
+    if geom and geom.get("source") == "mediapipe":
+        bio_lines = [f"Биометрия ({geom.get('points_count', 500)} точек):"]
+        if geom.get("face_shape"):
+            bio_lines.append(f"• Форма лица: {geom['face_shape']}")
+        sym = geom.get("symmetry_pct")
+        sz = geom.get("symmetry_zones") or {}
+        if sym is not None:
+            if sz:
+                bio_lines.append(
+                    f"• 3D-симметрия: {sym:.1f}% "
+                    f"(глаза {sz.get('eyes', 90):.0f}%, брови {sz.get('brows', 90):.0f}%, "
+                    f"нос/рот {sz.get('nose_mouth', 90):.0f}%, контур {sz.get('contour', 90):.0f}%)"
+                )
+            else:
+                bio_lines.append(f"• 3D-симметрия: {sym:.1f}%")
+        for m in (geom.get("metrics") or [])[:10]:
+            disp = f" {m['display']}" if m.get("display") else ""
+            bio_lines.append(f"• {m['name']}:{disp} — {m['status']} ({m['norm']})")
+        parts.append("\n".join(bio_lines))
+
+    return "\n\n".join(parts)
 
 
-def _score_bar_color(val):
-    if val >= 5.5:
-        return (52, 211, 153, 255)
-    if val >= 3.8:
-        return (76, 141, 255, 255)
-    if val >= 2.8:
-        return (245, 158, 11, 255)
-    return (244, 63, 94, 255)
+def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
+    g = normalize_gender(gender)
+    cfg = get_gender_config(g)
+    raw = clean_ai_text(part1)
+    if not raw:
+        return None, None, None, "", {}
+
+    raw_params = {}
+    for label, patterns in cfg["param_rules"]:
+        for pat in patterns:
+            m = re.search(
+                rf"(?im)^[\s•\-]*(?:\d+[.)]\s*)?{pat}[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*(?:/\s*8)?",
+                raw,
+            )
+            if m:
+                try:
+                    val = float(m.group(1).replace(",", "."))
+                    if 0.5 <= val <= 8.5:
+                        raw_params[label] = max(1.0, min(8.0, val))
+                        break
+                except ValueError:
+                    continue
+
+    if len(raw_params) < cfg["min_params_valid"]:
+        return None, None, None, "", {}
+
+    params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
+
+    bio_score = (geom or {}).get("bio_score")
+    if bio_score is not None and "Пропорции" in params:
+        core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
+        core_avg = sum(core_vals) / len(core_vals) if core_vals else params["Пропорции"]
+        w_bio = 0.25 if core_avg >= 6.2 else 0.40
+        params["Пропорции"] = round(
+            max(1.0, min(8.0, params["Пропорции"] * (1.0 - w_bio) + float(bio_score) * w_bio)),
+            1,
+        )
+
+    skin_cv = (geom or {}).get("skin_cv")
+    if skin_cv and not skin_cv.get("possible_blur"):
+        w_tex = 0.20 if skin_cv.get("high_noise") else 0.30
+        if "Текстура кожи" in params:
+            cv_t = float(skin_cv["texture_score"])
+            if skin_cv.get("high_noise") and params["Текстура кожи"] < cv_t:
+                params["Текстура кожи"] = round(params["Текстура кожи"] * 0.65 + cv_t * 0.35, 1)
+            else:
+                params["Текстура кожи"] = round(params["Текстура кожи"] * (1.0 - w_tex) + cv_t * w_tex, 1)
+        if "Тон кожи" in params:
+            cv_tn = float(skin_cv["tone_score"])
+            params["Тон кожи"] = round(params["Тон кожи"] * 0.72 + cv_tn * 0.28, 1)
+        if "Тёмные круги" in params:
+            cv_c = float(skin_cv["circles_score"])
+            params["Тёмные круги"] = round(params["Тёмные круги"] * 0.72 + cv_c * 0.28, 1)
+
+    if g == "m" and "Растительность" in params and "Гармония" in params:
+        low_txt = (raw + " " + (full_text or "")).lower()
+        messy_words = ("неряшлив", "неухож", "клочк", "неравномерн", "редкая бород", "редкая щетин")
+        if not any(mw in low_txt for mw in messy_words):
+            params["Растительность"] = params["Гармония"]
+
+    weights = cfg["param_weights"]
+    present_w_sum = sum(params[k] * weights.get(k, 0.05) for k in params)
+    present_w_tot = sum(weights.get(k, 0.05) for k in params)
+    fallback_avg = round(present_w_sum / max(1e-6, present_w_tot), 1)
+    for label, _ in cfg["param_rules"]:
+        if label not in params:
+            params[label] = fallback_avg
+
+    w_sum = sum(params[k] * weights.get(k, 0.05) for k in params)
+    w_tot = sum(weights.get(k, 0.05) for k in params)
+    final_score = round(max(1.0, min(8.0, w_sum / max(1e-6, w_tot))), 1)
+    category = category_by_score(final_score, gender=g)
+
+    m_verd = re.search(r"(?im)^Вердикт[:\s]+(.+)$", raw)
+    verdict = m_verd.group(1).strip() if m_verd else ""
+    verdict = re.sub(r"\s+", " ", verdict).strip(" \"'«»")[:160]
+
+    lines = [f"{label}: {params[label]:.1f}/8" for label, _ in cfg["param_rules"]]
+    lines.append("")
+    lines.append(f"Итоговая оценка: {final_score:.1f}/8")
+    lines.append(f"Категория: {category}")
+    if verdict:
+        lines.append(f"Вердикт: {verdict}")
+
+    return "\n".join(lines), final_score, category, verdict, params
 
 
-def _wrap_card_text(draw, text, font, max_w, max_lines=2):
-    words = (text or "").split()
-    lines = []
-    cur = ""
-    for w in words:
-        cand = f"{cur} {w}".strip()
-        if draw.textlength(cand, font=font) <= max_w:
-            cur = cand
-        else:
-            if cur:
-                lines.append(cur)
-                if len(lines) >= max_lines:
-                    cur = ""
-                    break
-            cur = w
-    if cur and len(lines) < max_lines:
-        lines.append(cur)
-    if lines and draw.textlength(lines[-1], font=font) > max_w:
-        s = lines[-1]
-        while s and draw.textlength(s + "…", font=font) > max_w:
-            s = s[:-1]
-        lines[-1] = s + "…"
-    return lines
+def normalize_profile_scores(part1, gender="m"):
+    g = normalize_gender(gender)
+    cfg = get_gender_config(g)
+    raw = clean_ai_text(part1)
+    if not raw:
+        return None, None, None, "", {}
+
+    params = {}
+    w_sum = 0.0
+    w_tot = 0.0
+    for label, pattern, weight in cfg["profile_param_rules"]:
+        m = re.search(
+            rf"(?im)^[\s•\-]*(?:\d+[.)]\s*)?{pattern}[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*(?:/\s*8)?",
+            raw,
+        )
+        if m:
+            try:
+                val = calibrate_single_score(float(m.group(1).replace(",", ".")))
+                params[label] = val
+                w_sum += val * weight
+                w_tot += weight
+            except ValueError:
+                continue
+
+    if len(params) < 4:
+        return None, None, None, "", {}
+
+    final_score = round(max(1.0, min(8.0, w_sum / max(1e-6, w_tot))), 1)
+    for label, _, _ in cfg["profile_param_rules"]:
+        if label not in params:
+            params[label] = final_score
+
+    category = category_by_score(final_score, gender=g)
+    m_verd = re.search(r"(?im)^Вердикт[:\s]+(.+)$", raw)
+    verdict = m_verd.group(1).strip() if m_verd else ""
+    verdict = re.sub(r"\s+", " ", verdict).strip(" \"'«»")[:160]
+
+    lines = [f"{label}: {params[label]:.1f}/8" for label, _, _ in cfg["profile_param_rules"]]
+    lines.append("")
+    lines.append(f"Итоговая оценка: {final_score:.1f}/8")
+    lines.append(f"Категория: {category}")
+    if verdict:
+        lines.append(f"Вердикт: {verdict}")
+
+    return "\n".join(lines), final_score, category, verdict, params
 
 
 def _calc_psl_percentile(score):
@@ -3847,66 +3923,181 @@ def _calc_psl_percentile(score):
     return max(1, min(99, int(round(pct))))
 
 
-def _draw_small_ring(draw, cx, cy, r, ratio, val_txt, label_txt, col):
+def _score_color(val):
+    v = float(val)
+    if v >= 5.5:
+        return (52, 211, 153, 255)
+    if v >= 3.8:
+        return (76, 141, 255, 255)
+    if v >= 2.8:
+        return (245, 158, 11, 255)
+    return (244, 63, 94, 255)
+
+
+def _tone_palette(tone):
+    if tone == "green":
+        return (16, 54, 42, 255), (27, 94, 68, 255), (52, 211, 153, 255)
+    if tone == "amber":
+        return (58, 42, 16, 255), (120, 82, 24, 255), (251, 191, 36, 255)
+    if tone == "red":
+        return (64, 22, 34, 255), (128, 38, 56, 255), (251, 113, 133, 255)
+    return (20, 41, 74, 255), (38, 79, 138, 255), (96, 165, 250, 255)
+
+
+def _pill_card(draw, x, y, w, h, text, font, bg, border, fg, base_size=None, bold=True):
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=bg, outline=border, width=1)
+    use_font = font
+    if draw.textlength(text, font=use_font) > (w - 14):
+        start_sz = int(base_size) if base_size else max(10, int(getattr(font, "size", 12)))
+        use_font = _fit_font(draw, text, max(20, w - 14), start_sz, min_size=8, bold=bold)
+    bb = draw.textbbox((0, 0), text, font=use_font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    draw.text((x + (w - tw) / 2.0, y + (h - th) / 2.0 - bb[1]), text, font=use_font, fill=fg)
+
+
+def _draw_ring_card(draw, cx, cy, radius, ratio, center_txt, label_txt, accent):
     ratio = max(0.0, min(1.0, float(ratio)))
-    box = (cx - r, cy - r, cx + r, cy + r)
-    draw.arc(box, start=0, end=360, fill=(30, 38, 56, 255), width=7)
+    bbox = (cx - radius, cy - radius, cx + radius, cy + radius)
+    draw.arc(bbox, start=0, end=360, fill=(30, 38, 56, 255), width=6)
     if ratio > 0.01:
-        draw.arc(box, start=-90, end=-90 + int(360 * ratio), fill=col, width=7)
+        draw.arc(bbox, start=-90, end=-90 + int(360 * ratio), fill=accent, width=6)
 
-    fv = get_font(20, bold=True)
-    bb = draw.textbbox((0, 0), val_txt, font=fv)
-    draw.text((cx - (bb[2] - bb[0]) / 2.0, cy - (bb[3] - bb[1]) / 2.0 - bb[1]), val_txt, font=fv, fill=(248, 250, 252, 255))
+    f_val = get_font(18 if len(center_txt) <= 4 else 15, bold=True)
+    vb = draw.textbbox((0, 0), center_txt, font=f_val)
+    vw, vh = vb[2] - vb[0], vb[3] - vb[1]
+    draw.text((cx - vw / 2.0, cy - vh / 2.0 - vb[1]), center_txt, font=f_val, fill=(248, 250, 252, 255))
 
-    fl = get_font(12, bold=False)
-    lb = draw.textbbox((0, 0), label_txt, font=fl)
-    draw.text((cx - (lb[2] - lb[0]) / 2.0, cy + r + 10), label_txt, font=fl, fill=(148, 163, 184, 255))
+    f_lbl = _fit_font(draw, label_txt, 134, 12, min_size=9, bold=False)
+    lb = draw.textbbox((0, 0), label_txt, font=f_lbl)
+    lw = lb[2] - lb[0]
+    draw.text((cx - lw / 2.0, cy + radius + 11), label_txt, font=f_lbl, fill=(148, 163, 184, 255))
 
 
-def _draw_harmony_radar(base_img, cx, cy, radius, labels, values):
+def _draw_radar_card(base_img, cx, cy, radius, labels, values):
     overlay = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
+    odraw = ImageDraw.Draw(overlay)
     n = len(labels)
     if n < 3:
         return base_img
 
-    for frac in (0.33, 0.66, 1.0):
-        ring = [
+    for frac in (0.25, 0.50, 0.75, 1.0):
+        ring_pts = [
             (
                 cx + radius * frac * math.cos(-math.pi / 2 + 2 * math.pi * i / n),
                 cy + radius * frac * math.sin(-math.pi / 2 + 2 * math.pi * i / n),
             )
             for i in range(n)
         ]
-        od.polygon(ring, outline=(38, 47, 68, 210))
+        odraw.polygon(ring_pts, outline=(38, 47, 68, 210))
 
-    fl = get_font(12, bold=False)
-    poly = []
-    for i, lbl in enumerate(labels):
+    f_lbl = get_font(12, bold=False)
+    poly_pts = []
+    for i, label in enumerate(labels):
         ang = -math.pi / 2 + 2 * math.pi * i / n
-        ca, sa = math.cos(ang), math.sin(ang)
-        od.line((cx, cy, cx + radius * ca, cy + radius * sa), fill=(38, 47, 68, 180), width=1)
+        cos_a, sin_a = math.cos(ang), math.sin(ang)
+        odraw.line((cx, cy, cx + radius * cos_a, cy + radius * sin_a), fill=(38, 47, 68, 190), width=1)
 
-        frac = max(0.15, min(1.0, float(values[i]) / 8.0))
-        poly.append((cx + radius * frac * ca, cy + radius * frac * sa))
+        frac = max(0.14, min(1.0, float(values[i]) / 8.0))
+        poly_pts.append((cx + radius * frac * cos_a, cy + radius * frac * sin_a))
 
-        bb = od.textbbox((0, 0), lbl, font=fl)
+        bb = odraw.textbbox((0, 0), label, font=f_lbl)
         lw, lh = bb[2] - bb[0], bb[3] - bb[1]
-        lx = cx + (radius + 17) * ca
-        ly = cy + (radius + 15) * sa
-        if ca < -0.35:
+        lx = cx + (radius + 16) * cos_a
+        ly = cy + (radius + 16) * sin_a
+        if cos_a < -0.25:
             tx = lx - lw
-        elif ca > 0.35:
+        elif cos_a > 0.25:
             tx = lx
         else:
             tx = lx - lw / 2.0
         ty = ly - lh / 2.0 - bb[1]
-        od.text((tx, ty), lbl, font=fl, fill=(148, 163, 184, 255))
+        odraw.text((tx, ty), label, font=f_lbl, fill=(148, 163, 184, 255))
 
-    od.polygon(poly, fill=(76, 141, 255, 68), outline=(96, 165, 250, 240))
-    for px, py in poly:
-        od.ellipse((px - 3, py - 3, px + 3, py + 3), fill=(191, 219, 254, 255))
+    odraw.polygon(poly_pts, fill=(76, 141, 255, 76), outline=(96, 165, 250, 245))
+    for px, py in poly_pts:
+        odraw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=(219, 234, 254, 255))
+
     return Image.alpha_composite(base_img, overlay)
+
+
+_MESH_CONTOUR_CHAINS = [
+    [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
+     148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
+    [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7, 33],
+    [263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249, 263],
+    [70, 63, 105, 66, 107],
+    [300, 293, 334, 296, 336],
+    [168, 6, 197, 195, 5, 4, 1, 19],
+    [129, 98, 97, 2, 326, 327, 358],
+    [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
+    [234, 116, 117, 118, 119, 120, 47, 195, 277, 349, 348, 347, 346, 345, 454],
+]
+
+_KEY_LANDMARK_DOTS = [
+    10, 151, 168, 1, 2, 0, 17, 152,
+    33, 133, 159, 145, 263, 362, 386, 374,
+    70, 105, 107, 300, 334, 336,
+    129, 358, 61, 291, 234, 454, 172, 397,
+]
+
+
+def crop_portrait_with_mesh(image_bytes, size, geom=None):
+    with io.BytesIO(image_bytes) as bio, Image.open(bio) as src:
+        img = src.convert("RGBA")
+        w, h = img.size
+
+        face_bbox = (geom or {}).get("face_bbox")
+        if face_bbox:
+            x0, y0, x1, y1 = face_bbox
+            fcx = (x0 + x1) * 0.5 * w
+            fcy = (y0 + y1) * 0.49 * h
+            fw = (x1 - x0) * w
+            fh = (y1 - y0) * h
+            side = min(w, h, max(fw * 1.92, fh * 1.65, min(w, h) * 0.48))
+        else:
+            side = float(min(w, h))
+            fcx, fcy = w * 0.5, h * 0.45
+
+        left = max(0.0, min(w - side, fcx - side * 0.5))
+        top = max(0.0, min(h - side, fcy - side * 0.48))
+        crop_box = (int(left), int(top), int(left + side), int(top + side))
+        cropped = img.crop(crop_box).resize((size, size), Image.Resampling.LANCZOS)
+
+        pts_500 = (geom or {}).get("pts_500_norm")
+        if pts_500 and len(pts_500) >= 468:
+            mesh_layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            mdraw = ImageDraw.Draw(mesh_layer)
+
+            def to_crop(pt_n):
+                px = (pt_n[0] * w - left) / max(1.0, side) * size
+                py = (pt_n[1] * h - top) / max(1.0, side) * size
+                return px, py
+
+            mapped = [to_crop(p) for p in pts_500]
+
+            for chain in _MESH_CONTOUR_CHAINS:
+                poly = [mapped[i] for i in chain if i < len(mapped)]
+                if len(poly) >= 2:
+                    mdraw.line(poly, fill=(210, 225, 255, 108), width=1)
+
+            for idx in range(0, len(mapped), 3):
+                mx, my = mapped[idx]
+                if 2 <= mx <= size - 2 and 2 <= my <= size - 2:
+                    mdraw.ellipse((mx - 1, my - 1, mx + 1, my + 1), fill=(226, 236, 255, 115))
+
+            for idx in _KEY_LANDMARK_DOTS:
+                if idx < len(mapped):
+                    mx, my = mapped[idx]
+                    if 3 <= mx <= size - 3 and 3 <= my <= size - 3:
+                        mdraw.ellipse((mx - 2.3, my - 2.3, mx + 2.3, my + 2.3), fill=(255, 255, 255, 220))
+
+            cropped = Image.alpha_composite(cropped, mesh_layer)
+
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size, size), radius=16, fill=255)
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        out.paste(cropped, (0, 0), mask)
+        return out
 
 
 def render_result_card(
@@ -3924,46 +4115,45 @@ def render_result_card(
     cfg = get_gender_config(g)
 
     if params is None or final_score is None:
-        parsed = extract_metrics_fallback(scores_text, gender=g) or {}
-        params = params if params is not None else (parsed.get("params") or {})
-        final_score = final_score if final_score is not None else float(parsed.get("final_score") or 4.0)
-        category = category or parsed.get("category") or category_by_score(final_score, gender=g)
-        verdict = verdict if verdict is not None else (parsed.get("verdict") or "")
+        fb = extract_metrics_fallback(scores_text, gender=g) or {}
+        params = params or fb.get("params") or {}
+        final_score = final_score if final_score is not None else float(fb.get("final_score") or 4.0)
+        category = category or fb.get("category") or category_by_score(final_score, gender=g)
+        verdict = verdict if verdict is not None else fb.get("verdict", "")
+    else:
+        category = category or category_by_score(final_score, gender=g)
+        verdict = verdict or ""
 
-    category = (category or category_by_score(final_score, gender=g)).upper()
-    verdict = (verdict or "").strip()
-
-    W, H = 900, 1148
-    BG = (11, 13, 19, 255)
-    CARD = (17, 20, 28, 255)
-    BORDER = (31, 38, 53, 255)
+    BG = (11, 14, 21, 255)
+    CARD = (18, 22, 32, 255)
+    BORDER = (34, 41, 58, 255)
     WHITE = (248, 250, 252, 255)
-    MUTED = (139, 149, 169, 255)
+    MUTED = (138, 150, 172, 255)
 
+    W, H = 900, 1140
     canvas = Image.new("RGBA", (W, H), BG)
     draw = ImageDraw.Draw(canvas)
 
-    # Шапка
-    draw.text((28, 24), "ADONIS PSL", font=get_font(22, bold=True), fill=WHITE)
-    b_bg = (42, 24, 54, 255) if g == "f" else (19, 36, 66, 255)
-    b_bd = (116, 58, 152, 255) if g == "f" else (36, 68, 122, 255)
+    draw.text((28, 22), "ADONIS PSL", font=get_font(22, bold=True), fill=WHITE)
+    b_bg = (42, 24, 54, 255) if g == "f" else (20, 41, 74, 255)
+    b_bd = (116, 58, 152, 255) if g == "f" else (38, 79, 138, 255)
     b_fg = (216, 180, 254, 255) if g == "f" else (96, 165, 250, 255)
-    _pill_card(draw, 174, 24, 140, 26, cfg["badge"], get_font(11, bold=True), b_bg, b_bd, b_fg)
+    _pill_card(draw, 174, 22, 152, 28, cfg["badge"], get_font(11, bold=True), b_bg, b_bd, b_fg, base_size=11, bold=True)
 
     wm = f"@{bot_username}" if bot_username else "ADONIS PSL"
-    wm_f = get_font(14, bold=False)
-    draw.text((W - 28 - draw.textlength(wm, font=wm_f), 28), wm, font=wm_f, fill=MUTED)
+    f_wm = get_font(14, bold=False)
+    wm_w = draw.textlength(wm, font=f_wm)
+    draw.text((W - 28 - wm_w, 26), wm, font=f_wm, fill=MUTED)
 
-    # Верхняя левая карточка (портрет + сетка)
-    draw.rounded_rectangle((28, 68, 348, 388), radius=20, fill=CARD, outline=BORDER, width=1)
-    portrait = crop_portrait_with_mesh(image_bytes, 296, geom=geom)
-    canvas.alpha_composite(portrait, (40, 80))
+    draw.rounded_rectangle((28, 68, 344, 388), radius=20, fill=CARD, outline=BORDER, width=1)
+    portrait = crop_portrait_with_mesh(image_bytes, 292, geom=geom)
+    canvas.alpha_composite(portrait, (40, 82))
     draw = ImageDraw.Draw(canvas)
 
     face_shape = (geom or {}).get("face_shape") or ""
     if face_shape:
-        f_sh = get_font(13, bold=True)
-        sw = int(draw.textlength(face_shape, font=f_sh)) + 24
+        f_sh = _fit_font(draw, face_shape, 210, 13, min_size=10, bold=True)
+        sw = min(236, int(draw.textlength(face_shape, font=f_sh)) + 26)
         draw.rounded_rectangle(
             (52, 336, 52 + sw, 364),
             radius=14,
@@ -3971,45 +4161,52 @@ def render_result_card(
             outline=(56, 70, 96, 220),
             width=1,
         )
-        draw.text((64, 342), face_shape, font=f_sh, fill=WHITE)
+        sb = draw.textbbox((0, 0), face_shape, font=f_sh)
+        stw, sth = sb[2] - sb[0], sb[3] - sb[1]
+        draw.text((52 + (sw - stw) / 2.0, 336 + (28 - sth) / 2.0 - sb[1]), face_shape, font=f_sh, fill=WHITE)
 
-    # Верхняя правая карточка (итоговая оценка + 3 кольца)
     draw.rounded_rectangle((364, 68, 872, 388), radius=20, fill=CARD, outline=BORDER, width=1)
     draw.text((390, 90), "ОБЩАЯ ОЦЕНКА", font=get_font(12, bold=True), fill=MUTED)
 
     f_big = get_font(56, bold=True)
     f_sl = get_font(26, bold=False)
     sc_str = f"{float(final_score):.1f}"
-    draw.text((390, 110), sc_str, font=f_big, fill=WHITE)
+    draw.text((390, 108), sc_str, font=f_big, fill=WHITE)
     sc_w = draw.textlength(sc_str, font=f_big)
-    draw.text((390 + sc_w + 4, 138), "/8", font=f_sl, fill=(100, 116, 139, 255))
+    sl_w = draw.textlength("/8", font=f_sl)
+    draw.text((390 + sc_w + 4, 136), "/8", font=f_sl, fill=(100, 116, 139, 255))
 
-    f_cat = get_font(14, bold=True)
-    cat_w = min(260, max(120, int(draw.textlength(category, font=f_cat)) + 30))
-    cat_x = int(390 + sc_w + 48)
-    if cat_x + cat_w > 850:
-        cat_x = 850 - cat_w
+    cat_x = int(390 + sc_w + sl_w + 22)
+    max_cat_w = max(120, 850 - cat_x)
+    cat_up = category.upper()
+    f_cat = _fit_font(draw, cat_up, max_cat_w - 24, 14, min_size=10, bold=True)
+    cat_w = min(max_cat_w, max(116, int(draw.textlength(cat_up, font=f_cat)) + 30))
     cat_tone = "green" if final_score >= 5.5 else "blue"
     c_bg, c_bd, c_fg = _tone_palette(cat_tone)
-    _pill_card(draw, cat_x, 128, cat_w, 32, category, f_cat, c_bg, c_bd, c_fg)
+    _pill_card(draw, cat_x, 126, cat_w, 32, cat_up, f_cat, c_bg, c_bd, c_fg, base_size=14, bold=True)
 
     pct = _calc_psl_percentile(final_score)
     draw.text(
-        (390, 178),
+        (390, 174),
         f"Выше, чем у {pct} из 100",
         font=get_font(15, bold=True),
         fill=(96, 165, 250, 255),
     )
 
-    fv = get_font(14, bold=False)
-    v_lines = _wrap_card_text(draw, verdict or "Биометрический анализ пропорций и анатомии лица.", fv, 452, max_lines=2)
+    v_raw = verdict or "Биометрический анализ пропорций и анатомии лица."
+    fv = get_font(13, bold=False)
+    v_lines = _wrap_card_text(draw, v_raw, fv, 456, max_lines=2)
+    if len(v_raw) > 76 and len(v_lines) == 2 and v_lines[-1].endswith("…"):
+        fv = get_font(12, bold=False)
+        v_lines = _wrap_card_text(draw, v_raw, fv, 456, max_lines=3)
+    line_h = 16 if getattr(fv, "size", 13) <= 12 else 19
     for i, line in enumerate(v_lines):
-        draw.text((390, 204 + i * 20), line, font=fv, fill=(203, 213, 225, 255))
+        draw.text((390, 200 + i * line_h), line, font=fv, fill=(203, 213, 225, 255))
 
     sym_pct = (geom or {}).get("symmetry_pct")
-    skin_vals = [params[k] for k in ("Текстура кожи", "Тон кожи", "Тёмные круги") if k in params]
+    skin_vals = [float(params[k]) for k in ("Текстура кожи", "Тон кожи", "Тёмные круги") if k in params]
     skin_avg = sum(skin_vals) / len(skin_vals) if skin_vals else float(final_score)
-    harm_val = float(params.get("Гармония", final_score))
+    harmony_val = float(params.get("Гармония", final_score))
 
     if sym_pct is not None:
         r1_txt, r1_rat, r1_lbl = f"{sym_pct:.0f}%", sym_pct / 100.0, "Симметрия"
@@ -4017,68 +4214,68 @@ def render_result_card(
         pv = float(params.get("Пропорции", final_score))
         r1_txt, r1_rat, r1_lbl = f"{pv:.1f}", pv / 8.0, "Пропорции"
 
-    _draw_small_ring(draw, 464, 310, 38, r1_rat, r1_txt, r1_lbl, (76, 141, 255, 255))
-    _draw_small_ring(draw, 618, 310, 38, skin_avg / 8.0, f"{skin_avg:.1f}", "Состояние кожи", (56, 189, 248, 255))
-    _draw_small_ring(draw, 772, 310, 38, harm_val / 8.0, f"{harm_val:.1f}", "Гармония черт", (129, 140, 248, 255))
+    _draw_ring_card(draw, 464, 308, 38, r1_rat, r1_txt, r1_lbl, (76, 141, 255, 255))
+    _draw_ring_card(draw, 618, 308, 38, skin_avg / 8.0, f"{skin_avg:.1f}", "Состояние кожи", (56, 189, 248, 255))
+    _draw_ring_card(draw, 772, 308, 38, harmony_val / 8.0, f"{harmony_val:.1f}", "Гармония черт", (129, 140, 248, 255))
 
-    # Нижняя левая карточка (оценки по чертам)
-    draw.rounded_rectangle((28, 408, 434, 1094), radius=20, fill=CARD, outline=BORDER, width=1)
-    draw.text((52, 430), "ОЦЕНКИ ПО ЧЕРТАМ", font=get_font(12, bold=True), fill=MUTED)
+    draw.rounded_rectangle((28, 408, 434, 1084), radius=20, fill=CARD, outline=BORDER, width=1)
+    draw.text((50, 428), "ОЦЕНКИ ПО ЧЕРТАМ", font=get_font(12, bold=True), fill=MUTED)
 
-    f_lbl = get_font(15, bold=False)
+    ordered_keys = cfg["ordered_card_keys"]
+    row_step = 47 if len(ordered_keys) >= 13 else 50
+    ry = 462
     f_num = get_font(15, bold=True)
-    keys = cfg["ordered_card_keys"]
-    row_step = 48 if len(keys) <= 13 else 44
-    cur_y = 468
-
-    for key in keys:
+    for key in ordered_keys:
         if key == "__SYMMETRY__":
-            draw.text((52, cur_y), "Симметрия", font=f_lbl, fill=(226, 232, 240, 255))
+            f_lbl = _fit_font(draw, "Симметрия", 148, 14, min_size=11, bold=False)
+            draw.text((50, ry + 2), "Симметрия", font=f_lbl, fill=(226, 232, 240, 255))
             if sym_pct is not None:
-                s_txt = f"{sym_pct:.0f}%"
-                s_st = (geom or {}).get("symmetry_status") or "В норме"
-                s_tn = (geom or {}).get("symmetry_tone") or "blue"
+                s_col = (52, 211, 153, 255) if sym_pct >= 93.0 else ((76, 141, 255, 255) if sym_pct >= 87.0 else (245, 158, 11, 255))
+                draw.text((200, ry + 2), f"{sym_pct:.0f}%", font=f_num, fill=s_col)
+                s_lbl, s_tone = (
+                    ("Идеал", "green")
+                    if sym_pct >= 94.5
+                    else (("Высокая", "green") if sym_pct >= 90.0 else (("В норме", "blue") if sym_pct >= 85.0 else ("Зона роста", "amber")))
+                )
+                pb, pbd, pfg = _tone_palette(s_tone)
+                _pill_card(draw, 260, ry, 148, 24, s_lbl, get_font(11, bold=True), pb, pbd, pfg, base_size=11, bold=True)
             else:
-                s_txt, s_st, s_tn = "—", "Визуально", "blue"
-            draw.text((196, cur_y), s_txt, font=f_num, fill=(96, 165, 250, 255))
-            pb, pbd, pfg = _tone_palette(s_tn)
-            _pill_card(draw, 260, cur_y - 3, 148, 26, s_st, get_font(12, bold=True), pb, pbd, pfg)
-            cur_y += row_step
-            continue
+                draw.text((200, ry + 2), "—", font=f_num, fill=MUTED)
+        else:
+            val = float(params.get(key, final_score))
+            f_lbl = _fit_font(draw, key, 148, 14, min_size=10, bold=False)
+            draw.text((50, ry + 2), key, font=f_lbl, fill=(226, 232, 240, 255))
+            col = _score_color(val)
+            draw.text((204, ry + 2), f"{val:.1f}", font=f_num, fill=col)
 
-        val = float(params.get(key, final_score))
-        bcol = _score_bar_color(val)
-        draw.text((52, cur_y), key, font=f_lbl, fill=(226, 232, 240, 255))
-        draw.text((198, cur_y), f"{val:.1f}", font=f_num, fill=bcol)
+            bx0, bx1 = 260, 408
+            draw.rounded_rectangle((bx0, ry + 7, bx1, ry + 17), radius=5, fill=(28, 35, 51, 255))
+            fw = max(10, int((bx1 - bx0) * max(0.0, min(1.0, val / 8.0))))
+            draw.rounded_rectangle((bx0, ry + 7, bx0 + fw, ry + 17), radius=5, fill=col)
+        ry += row_step
 
-        bx0, bx1 = 258, 408
-        draw.rounded_rectangle((bx0, cur_y + 5, bx1, cur_y + 15), radius=5, fill=(28, 35, 51, 255))
-        fw = max(10, int((bx1 - bx0) * max(0.0, min(1.0, val / 8.0))))
-        draw.rounded_rectangle((bx0, cur_y + 5, bx0 + fw, cur_y + 15), radius=5, fill=bcol)
-        cur_y += row_step
-
-    # Нижняя правая верхняя карточка (Пропорции 500 точек)
-    draw.rounded_rectangle((450, 408, 872, 826), radius=20, fill=CARD, outline=BORDER, width=1)
-    pts_cnt = (geom or {}).get("points_count") or 0
-    prop_title = f"ПРОПОРЦИИ ({pts_cnt} ТОЧЕК)" if pts_cnt > 0 else "ПРОПОРЦИИ ЛИЦА"
-    draw.text((472, 430), prop_title, font=get_font(12, bold=True), fill=MUTED)
+    draw.rounded_rectangle((452, 408, 872, 824), radius=20, fill=CARD, outline=BORDER, width=1)
+    is_mp = (geom or {}).get("source") == "mediapipe"
+    prop_title = f"ПРОПОРЦИИ ({geom.get('points_count', 500)} ТОЧЕК)" if is_mp else "ПРОПОРЦИИ ЛИЦА"
+    draw.text((472, 426), prop_title, font=get_font(12, bold=True), fill=MUTED)
 
     g_metrics = (geom or {}).get("metrics") or []
     if not g_metrics:
         g_metrics = [
-            {"name": n, "norm": nm, "display": "", "status": "В норме", "tone": "blue"}
-            for n, nm in get_visual_prop_specs(g)
+            {"name": n, "norm": nl, "display": "", "status": "В норме", "tone": "blue"}
+            for n, nl in get_visual_prop_specs(g)
         ]
 
-    f_pn = get_font(13, bold=True)
-    f_pnorm = get_font(10, bold=False)
     f_pval = get_font(13, bold=True)
     f_pst = get_font(11, bold=True)
-
-    py = 462
+    py = 458
     for m in g_metrics[:10]:
-        draw.text((472, py), m["name"], font=f_pn, fill=(226, 232, 240, 255))
-        draw.text((472, py + 16), m.get("norm", ""), font=f_pnorm, fill=(100, 116, 139, 255))
+        name_txt = m["name"]
+        norm_txt = m.get("norm", "")
+        f_pn_fit = _fit_font(draw, name_txt, 178, 13, min_size=10, bold=True)
+        draw.text((472, py), name_txt, font=f_pn_fit, fill=(226, 232, 240, 255))
+        f_pnorm_fit = _fit_font(draw, norm_txt, 178, 10, min_size=8, bold=False)
+        draw.text((472, py + 15), norm_txt, font=f_pnorm_fit, fill=(100, 116, 139, 255))
 
         disp = m.get("display") or ""
         if disp:
@@ -4086,32 +4283,29 @@ def render_result_card(
             draw.text((714 - dw, py + 5), disp, font=f_pval, fill=WHITE)
 
         pb, pbd, pfg = _tone_palette(m.get("tone", "blue"))
-        _pill_card(draw, 728, py + 2, 124, 24, m.get("status", "В норме"), f_pst, pb, pbd, pfg)
+        _pill_card(draw, 722, py + 2, 134, 24, m.get("status", "В норме"), f_pst, pb, pbd, pfg, base_size=11, bold=True)
         py += 36
 
-    # Нижняя правая нижняя карточка (Радар Гармония)
-    draw.rounded_rectangle((450, 842, 872, 1094), radius=20, fill=CARD, outline=BORDER, width=1)
-    draw.text((472, 862), "ГАРМОНИЯ", font=get_font(12, bold=True), fill=MUTED)
+    draw.rounded_rectangle((452, 842, 872, 1084), radius=20, fill=CARD, outline=BORDER, width=1)
+    draw.text((472, 858), "РАДАР ЧЕРТ", font=get_font(12, bold=True), fill=MUTED)
 
-    radar_labels = ["Глаза", "Брови", "Губы", "Нос", "Пропорции", "Скулы", "Подбородок", "Кожа"]
+    radar_labels = ["Глаза", "Скулы", "Челюсть", "Нос", "Пропорции", "Кожа", "Брови"]
     radar_vals = [
         float(params.get("Глаза", final_score)),
-        float(params.get("Брови", final_score)),
-        float(params.get("Губы", final_score)),
-        float(params.get("Нос", final_score)),
-        float(params.get("Пропорции", final_score)),
         float(params.get("Скулы", final_score)),
         float(params.get("Подбородок", final_score)),
-        float(skin_avg),
+        float(params.get("Нос", final_score)),
+        float(params.get("Пропорции", final_score)),
+        skin_avg,
+        float(params.get("Брови", final_score)),
     ]
-    canvas = _draw_harmony_radar(canvas, 661, 982, 74, radar_labels, radar_vals)
+    canvas = _draw_radar_card(canvas, 662, 974, 66, radar_labels, radar_vals)
     draw = ImageDraw.Draw(canvas)
 
-    # Подвал
-    f_foot = get_font(12, bold=False)
-    foot_txt = f"ADONIS PSL  •  BIOMETRIC FACE ANALYSIS  •  {wm}"
-    fw_t = draw.textlength(foot_txt, font=f_foot)
-    draw.text(((W - fw_t) / 2.0, 1112), foot_txt, font=f_foot, fill=(100, 116, 139, 255))
+    footer = f"ADONIS PSL • BIOMETRIC FACE ANALYSIS • {wm}"
+    f_ft = get_font(12, bold=False)
+    fw_t = draw.textlength(footer, font=f_ft)
+    draw.text(((W - fw_t) / 2.0, 1104), footer, font=f_ft, fill=(100, 116, 139, 255))
 
     with io.BytesIO() as out_buf:
         canvas.convert("RGB").save(out_buf, format="JPEG", quality=92, subsampling=0)
@@ -4131,412 +4325,97 @@ def render_profile_card(
     g = normalize_gender(gender)
     cfg = get_gender_config(g)
     params = params or {}
-    final_score = float(final_score or 4.0)
-    category = (category or category_by_score(final_score, gender=g)).upper()
-    verdict = (verdict or "").strip()
+    final_score = float(final_score) if final_score is not None else 4.0
+    category = category or category_by_score(final_score, gender=g)
+    verdict = verdict or "Структурная оценка бокового профиля лица."
 
-    W, H = 900, 820
-    BG = (11, 13, 19, 255)
-    CARD = (17, 20, 28, 255)
-    BORDER = (31, 38, 53, 255)
+    BG = (11, 14, 21, 255)
+    CARD = (18, 22, 32, 255)
+    BORDER = (34, 41, 58, 255)
     WHITE = (248, 250, 252, 255)
-    MUTED = (139, 149, 169, 255)
+    MUTED = (138, 150, 172, 255)
 
+    W, H = 900, 560
     canvas = Image.new("RGBA", (W, H), BG)
     draw = ImageDraw.Draw(canvas)
 
-    draw.text((28, 24), "ADONIS PSL", font=get_font(22, bold=True), fill=WHITE)
-    _pill_card(
-        draw,
-        174,
-        24,
-        174,
-        26,
-        cfg["profile_badge"],
-        get_font(11, bold=True),
-        (40, 26, 56, 255),
-        (114, 64, 158, 255),
-        (216, 180, 254, 255),
-    )
-    wm = f"@{bot_username}" if bot_username else "ADONIS PSL"
-    wm_f = get_font(14, bold=False)
-    draw.text((W - 28 - draw.textlength(wm, font=wm_f), 28), wm, font=wm_f, fill=MUTED)
+    draw.text((28, 22), "ADONIS PSL", font=get_font(22, bold=True), fill=WHITE)
+    b_bg = (42, 24, 54, 255) if g == "f" else (20, 41, 74, 255)
+    b_bd = (116, 58, 152, 255) if g == "f" else (38, 79, 138, 255)
+    b_fg = (216, 180, 254, 255) if g == "f" else (96, 165, 250, 255)
+    _pill_card(draw, 174, 22, 176, 28, cfg["profile_badge"], get_font(11, bold=True), b_bg, b_bd, b_fg, base_size=11, bold=True)
 
-    draw.rounded_rectangle((28, 68, 348, 388), radius=20, fill=CARD, outline=BORDER, width=1)
-    portrait = crop_portrait_with_mesh(image_bytes, 296, geom=None)
-    canvas.alpha_composite(portrait, (40, 80))
+    wm = f"@{bot_username}" if bot_username else "ADONIS PSL"
+    f_wm = get_font(14, bold=False)
+    draw.text((W - 28 - draw.textlength(wm, font=f_wm), 26), wm, font=f_wm, fill=MUTED)
+
+    draw.rounded_rectangle((28, 68, 344, 504), radius=20, fill=CARD, outline=BORDER, width=1)
+    with io.BytesIO(image_bytes) as bio, Image.open(bio) as src:
+        im = src.convert("RGBA")
+        iw, ih = im.size
+        tw, th = 292, 412
+        tr = tw / float(th)
+        if iw / float(ih) > tr:
+            ch = ih
+            cw = ch * tr
+        else:
+            cw = iw
+            ch = cw / tr
+        left = (iw - cw) * 0.5
+        top = (ih - ch) * 0.44
+        cropped = im.crop((int(left), int(top), int(left + cw), int(top + ch))).resize((tw, th), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (tw, th), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, tw, th), radius=16, fill=255)
+        port = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        port.paste(cropped, (0, 0), mask)
+    canvas.alpha_composite(port, (40, 80))
     draw = ImageDraw.Draw(canvas)
 
-    draw.rounded_rectangle((364, 68, 872, 388), radius=20, fill=CARD, outline=BORDER, width=1)
-    draw.text((390, 94), "ОЦЕНКА БОКОВОГО ПРОФИЛЯ", font=get_font(12, bold=True), fill=MUTED)
+    draw.rounded_rectangle((364, 68, 872, 504), radius=20, fill=CARD, outline=BORDER, width=1)
+    draw.text((390, 90), "ОЦЕНКА БОКОВОГО ПРОФИЛЯ", font=get_font(12, bold=True), fill=MUTED)
 
-    f_big = get_font(64, bold=True)
-    f_sl = get_font(28, bold=False)
+    f_big = get_font(52, bold=True)
+    f_sl = get_font(24, bold=False)
     sc_str = f"{final_score:.1f}"
-    draw.text((390, 122), sc_str, font=f_big, fill=WHITE)
+    draw.text((390, 108), sc_str, font=f_big, fill=WHITE)
     sc_w = draw.textlength(sc_str, font=f_big)
-    draw.text((390 + sc_w + 6, 156), "/8", font=f_sl, fill=(100, 116, 139, 255))
+    sl_w = draw.textlength("/8", font=f_sl)
+    draw.text((390 + sc_w + 4, 134), "/8", font=f_sl, fill=(100, 116, 139, 255))
 
-    f_cat = get_font(15, bold=True)
-    cat_w = min(280, max(120, int(draw.textlength(category, font=f_cat)) + 34))
+    cat_x = int(390 + sc_w + sl_w + 20)
+    max_cat_w = max(120, 850 - cat_x)
+    cat_up = category.upper()
+    f_cat = _fit_font(draw, cat_up, max_cat_w - 24, 14, min_size=10, bold=True)
+    cat_w = min(max_cat_w, max(116, int(draw.textlength(cat_up, font=f_cat)) + 30))
     c_bg, c_bd, c_fg = _tone_palette("green" if final_score >= 5.5 else "blue")
-    _pill_card(draw, 390, 206, cat_w, 34, category, f_cat, c_bg, c_bd, c_fg)
+    _pill_card(draw, cat_x, 124, cat_w, 32, cat_up, f_cat, c_bg, c_bd, c_fg, base_size=14, bold=True)
 
-    pct = _calc_psl_percentile(final_score)
-    draw.text((390, 256), f"Выше, чем у {pct} из 100", font=get_font(16, bold=True), fill=(96, 165, 250, 255))
+    fv = get_font(13, bold=False)
+    for i, line in enumerate(_wrap_card_text(draw, verdict, fv, 456, max_lines=2)):
+        draw.text((390, 174 + i * 19), line, font=fv, fill=(203, 213, 225, 255))
 
-    fv = get_font(15, bold=False)
-    for i, line in enumerate(_wrap_card_text(draw, verdict or "Структурная оценка проекций профиля.", fv, 452, max_lines=3)):
-        draw.text((390, 288 + i * 22), line, font=fv, fill=(203, 213, 225, 255))
-
-    draw.rounded_rectangle((28, 408, 872, 766), radius=20, fill=CARD, outline=BORDER, width=1)
-    draw.text((54, 430), "СТРУКТУРА БОКОВОГО ПРОФИЛЯ", font=get_font(12, bold=True), fill=MUTED)
-
-    f_lbl = get_font(17, bold=False)
-    f_num = get_font(17, bold=True)
-    cy = 470
+    py = 232
+    f_num = get_font(15, bold=True)
     for label, _, _ in cfg["profile_param_rules"]:
         val = float(params.get(label, final_score))
-        bcol = _score_bar_color(val)
-        draw.text((54, cy), label, font=f_lbl, fill=(226, 232, 240, 255))
-        draw.text((392, cy), f"{val:.1f}/8", font=f_num, fill=bcol)
+        f_lbl = _fit_font(draw, label, 224, 14, min_size=11, bold=False)
+        draw.text((390, py), label, font=f_lbl, fill=(226, 232, 240, 255))
+        col = _score_color(val)
+        draw.text((628, py), f"{val:.1f}", font=f_num, fill=col)
 
-        bx0, bx1 = 480, 842
-        draw.rounded_rectangle((bx0, cy + 6, bx1, cy + 18), radius=6, fill=(28, 35, 51, 255))
-        fw = max(12, int((bx1 - bx0) * max(0.0, min(1.0, val / 8.0))))
-        draw.rounded_rectangle((bx0, cy + 6, bx0 + fw, cy + 18), radius=6, fill=bcol)
-        cy += 48
+        bx0, bx1 = 684, 846
+        draw.rounded_rectangle((bx0, py + 6, bx1, py + 16), radius=5, fill=(28, 35, 51, 255))
+        fw = max(10, int((bx1 - bx0) * max(0.0, min(1.0, val / 8.0))))
+        draw.rounded_rectangle((bx0, py + 6, bx0 + fw, py + 16), radius=5, fill=col)
+        py += 44
 
-    f_foot = get_font(12, bold=False)
-    foot_txt = f"ADONIS PSL  •  SIDE PROFILE PRO  •  {wm}"
-    draw.text(((W - draw.textlength(foot_txt, font=f_foot)) / 2.0, 786), foot_txt, font=f_foot, fill=(100, 116, 139, 255))
+    footer = f"ADONIS PSL • SIDE PROFILE ANALYSIS • {wm}"
+    f_ft = get_font(12, bold=False)
+    draw.text(((W - draw.textlength(footer, font=f_ft)) / 2.0, 524), footer, font=f_ft, fill=(100, 116, 139, 255))
 
     with io.BytesIO() as out_buf:
         canvas.convert("RGB").save(out_buf, format="JPEG", quality=92, subsampling=0)
         return out_buf.getvalue()
-
-
-def _build_key_model_candidates():
-    global _key_index
-    models = get_active_models()
-    now = time.time()
-    with _key_lock:
-        n_keys = len(API_KEYS)
-        start = _key_index % max(1, n_keys)
-        _key_index = (_key_index + 1) % max(1, n_keys)
-        ordered_keys = API_KEYS[start:] + API_KEYS[:start]
-
-        ready = []
-        fallback = []
-        for model in models:
-            m_cd = _model_blocked_until.get(model, 0.0)
-            for key in ordered_keys:
-                k_cd = _key_blocked_until.get(key, 0.0)
-                p_cd = _pair_blocked_until.get((key, model), 0.0)
-                if now >= max(m_cd, k_cd, p_cd):
-                    ready.append((key, model))
-                else:
-                    fallback.append((max(m_cd, k_cd, p_cd), key, model))
-
-    if ready:
-        return ready
-    fallback.sort(key=lambda item: item[0])
-    return [(k, m) for _, k, m in fallback[:4]]
-
-
-def _set_cooldown(key, model, status_code):
-    now = time.time()
-    with _key_lock:
-        if status_code == 404:
-            _model_blocked_until[model] = now + 900.0
-        elif status_code in (401, 403):
-            _key_blocked_until[key] = now + 600.0
-        elif status_code == 429:
-            _pair_blocked_until[(key, model)] = now + 45.0
-        elif status_code >= 500:
-            _pair_blocked_until[(key, model)] = now + 15.0
-
-
-def _call_gemini_raw(parts, temperature=0.0, max_tokens=2048):
-    candidates = _build_key_model_candidates()
-    if not candidates:
-        return None, "Нет доступных API-ключей или моделей Gemini."
-
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": float(temperature),
-            "topP": 0.9,
-            "maxOutputTokens": int(max_tokens),
-        },
-        "safetySettings": [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-        ],
-    }
-
-    last_err = "Нет ответа от сервера ИИ."
-    sess = _get_gemini_session()
-
-    for key, model in candidates:
-        url = f"{GEMINI_BASE_URL}/v1beta/models/{model}:generateContent?key={key}"
-        try:
-            resp = sess.post(url, json=payload, timeout=(12, 75))
-            if resp.status_code != 200:
-                _set_cooldown(key, model, resp.status_code)
-                short_body = (resp.text or "")[:180].replace("\n", " ")
-                last_err = f"HTTP {resp.status_code} ({model}): {short_body}"
-                log_error(f"Gemini error: {last_err}")
-                continue
-
-            data = resp.json()
-            cands = data.get("candidates") or []
-            if not cands:
-                fb = data.get("promptFeedback") or {}
-                last_err = f"Пустой ответ Gemini ({model}): {fb}"
-                log_error(last_err)
-                continue
-
-            content = cands[0].get("content") or {}
-            text_chunks = [p.get("text", "") for p in (content.get("parts") or []) if p.get("text")]
-            full_text = "\n".join(text_chunks).strip()
-            if full_text:
-                return full_text, None
-
-            last_err = f"Модель {model} вернула пустой текст (finishReason={cands[0].get('finishReason')})."
-            log_error(last_err)
-        except requests.exceptions.Timeout:
-            last_err = f"Таймаут запроса к {model}."
-            log_error(last_err)
-        except requests.exceptions.RequestException as err:
-            last_err = f"Сетевая ошибка ({model}): {type(err).__name__}"
-            log_error(last_err)
-        except ValueError:
-            last_err = f"Некорректный JSON от {model}."
-            log_error(last_err)
-
-    return None, last_err
-
-
-def call_gemini_vision(image_bytes, prompt, temperature=0.0, max_tokens=2200):
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-    parts = [
-        {"text": prompt},
-        {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
-    ]
-    return _call_gemini_raw(parts, temperature=temperature, max_tokens=max_tokens)
-
-
-def call_gemini_text(prompt, temperature=0.35, max_tokens=1800):
-    parts = [{"text": prompt}]
-    return _call_gemini_raw(parts, temperature=temperature, max_tokens=max_tokens)
-
-
-def clean_ai_text(text):
-    if not text:
-        return ""
-    s = text.replace("\r\n", "\n").replace("\r", "\n")
-    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
-    s = re.sub(r"^\s*#+\s*", "", s, flags=re.MULTILINE)
-    s = s.replace("`", "")
-    s = re.sub(r"\n{3,}", "\n\n", s)
-    return s.strip()
-
-
-def _extract_param_score(text, patterns):
-    for pat in patterns:
-        m = re.search(
-            rf"(?im)^[\s•\-*]*(?:\d+[.)]\s*)?{pat}[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*/\s*8",
-            text,
-        )
-        if m:
-            try:
-                return max(1.0, min(8.0, float(m.group(1).replace(",", "."))))
-            except ValueError:
-                continue
-    return None
-
-
-def _extract_verdict(text):
-    m = re.search(r"(?im)^[\s•\-*]*Вердикт[:\s]+(.+)$", text)
-    if not m:
-        return ""
-    v = clean_ai_text(m.group(1)).strip(" \"'«»")
-    return v[:140]
-
-
-def normalize_adult_scores(part1_text, full_text="", geom=None, gender="m"):
-    """Парсит, калибрует и выравнивает оценки анфас по 500 точкам, CV кожи и правилам гармонии."""
-    g = normalize_gender(gender)
-    cfg = get_gender_config(g)
-    raw_params = {}
-
-    for label, patterns in cfg["param_rules"]:
-        val = _extract_param_score(part1_text, patterns)
-        if val is not None:
-            raw_params[label] = val
-
-    if len(raw_params) < cfg["min_params_valid"]:
-        return None, None, None, None, None
-
-    params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
-
-    # 1. Привязка «Пропорций» к реальному 500-точечному индексу MediaPipe на чистом анфасе
-    if geom and geom.get("source") == "mediapipe" and geom.get("prop_score") is not None:
-        pose = geom.get("pose") or {}
-        if abs(float(pose.get("yaw", 0.0))) <= 12.0 and abs(float(pose.get("pitch", 0.0))) <= 12.0:
-            geo_p = float(geom["prop_score"])
-            if "Пропорции" in params:
-                params["Пропорции"] = round(
-                    max(1.0, min(8.0, params["Пропорции"] * 0.65 + geo_p * 0.35)),
-                    1,
-                )
-
-    # 2. Объективная CV-коррекция кожи (защита от ложных штрафов за свет и шум матрицы)
-    skin_cv = (geom or {}).get("skin_cv")
-    if skin_cv and float(skin_cv.get("confidence", 0.0)) >= 0.40:
-        conf = float(skin_cv["confidence"])
-        w_tex = min(0.32, 0.34 * conf)
-        w_tone = min(0.30, 0.32 * conf)
-        w_ue = min(0.28, 0.30 * conf)
-        if "Текстура кожи" in params and skin_cv.get("texture_score") is not None:
-            params["Текстура кожи"] = round(
-                max(1.0, min(8.0, params["Текстура кожи"] * (1.0 - w_tex) + float(skin_cv["texture_score"]) * w_tex)),
-                1,
-            )
-        if "Тон кожи" in params and skin_cv.get("tone_score") is not None:
-            params["Тон кожи"] = round(
-                max(1.0, min(8.0, params["Тон кожи"] * (1.0 - w_tone) + float(skin_cv["tone_score"]) * w_tone)),
-                1,
-            )
-        if "Тёмные круги" in params and skin_cv.get("undereye_score") is not None:
-            params["Тёмные круги"] = round(
-                max(1.0, min(8.0, params["Тёмные круги"] * (1.0 - w_ue) + float(skin_cv["undereye_score"]) * w_ue)),
-                1,
-            )
-
-    # 3. Выравнивание «Растительности» по «Гармонии» (чистое бритьё / аккуратная щетина не штрафуются)
-    if g == "m" and "Растительность" in params and "Гармония" in params:
-        combined_txt = f"{part1_text}\n{full_text}".lower()
-        bad_beard = bool(
-            re.search(
-                r"(неухоженн|неряшлив|клочк|редк[а-я]+\s+бород|неровн[а-я]+\s+(?:бород|щетин))",
-                combined_txt,
-            )
-        )
-        if not bad_beard and params["Растительность"] < params["Гармония"]:
-            params["Растительность"] = params["Гармония"]
-
-    # 4. Взвешенный итог + защита от искажения второстепенными параметрами в обе стороны
-    weights = cfg["param_weights"]
-    w_sum = sum(params[k] * weights.get(k, 0.05) for k in params)
-    w_tot = sum(weights.get(k, 0.05) for k in params)
-    weighted = w_sum / max(1e-6, w_tot)
-
-    bone_keys = [k for k in cfg["core_bone_keys"] if k in params]
-    if bone_keys:
-        bone_avg = sum(params[k] for k in bone_keys) / len(bone_keys)
-        harm = params.get("Гармония", bone_avg)
-        core_ref = bone_avg * 0.72 + harm * 0.28
-
-        # Сильная модельная костная база не должна падать из-за мелочей
-        if core_ref >= 6.0 and weighted < core_ref - 0.15:
-            weighted = core_ref - 0.15
-        # Слабая/обычная костная база не должна искусственно раздуваться за счёт кожи/губ
-        elif bone_avg <= 4.3 and weighted > bone_avg + 0.35:
-            weighted = bone_avg + 0.35
-
-    final_score = round(max(1.0, min(8.0, weighted)), 1)
-    category = category_by_score(final_score, gender=g)
-    verdict = _extract_verdict(part1_text)
-
-    ordered = [(label, params[label]) for label, _ in cfg["param_rules"] if label in params]
-    lines = [f"{label}: {val:.1f}/8" for label, val in ordered]
-    lines.append("")
-    lines.append(f"Итоговая оценка: {final_score:.1f}/8")
-    lines.append(f"Категория: {category}")
-    if verdict:
-        lines.append(f"Вердикт: {verdict}")
-
-    return "\n".join(lines), final_score, category, verdict, params
-
-
-def normalize_profile_scores(part1_text, gender="m"):
-    """Парсит и калибрует 6 параметров бокового профиля PRO."""
-    if not part1_text or "NOT_PROFILE" in part1_text.upper():
-        return None, None, None, None, None
-
-    g = normalize_gender(gender)
-    cfg = get_gender_config(g)
-    params = {}
-    w_sum = 0.0
-    w_tot = 0.0
-
-    for label, pat, weight in cfg["profile_param_rules"]:
-        val = _extract_param_score(part1_text, [pat])
-        if val is not None:
-            cal = calibrate_single_score(val)
-            params[label] = cal
-            w_sum += cal * weight
-            w_tot += weight
-
-    if len(params) < 4:
-        return None, None, None, None, None
-
-    final_score = round(max(1.0, min(8.0, w_sum / max(1e-6, w_tot))), 1)
-    category = category_by_score(final_score, gender=g)
-    verdict = _extract_verdict(part1_text)
-
-    lines = [f"{label}: {params[label]:.1f}/8" for label, _, _ in cfg["profile_param_rules"] if label in params]
-    lines.append("")
-    lines.append(f"Итоговая оценка профиля: {final_score:.1f}/8")
-    lines.append(f"Категория: {category}")
-    if verdict:
-        lines.append(f"Вердикт: {verdict}")
-
-    return "\n".join(lines), final_score, category, verdict, params
-
-
-def _format_full_breakdown(full_text, geom=None):
-    parts = []
-    if geom and geom.get("metrics"):
-        pts_cnt = geom.get("points_count") or 500
-        title = (
-            f"📐 Пропорции ({pts_cnt} точек, полный охват лица):"
-            if geom.get("source") == "mediapipe"
-            else "📐 Пропорции лица:"
-        )
-        lines = [title]
-        for m in geom["metrics"]:
-            if m.get("display"):
-                lines.append(f"• {m['name']}: {m['display']} — {m['status']} ({m['norm']})")
-            else:
-                lines.append(f"• {m['name']}: {m['status']} ({m['norm']})")
-        lines.append(f"• Симметрия (18 пар, 3D): {geom['symmetry_pct']:.1f}% — {geom['symmetry_status']}")
-        sz = geom.get("symmetry_zones") or {}
-        if sz:
-            lines.append(
-                f"  По зонам: глаза {sz.get('eyes', 0):.0f}% | брови {sz.get('brows', 0):.0f}% | "
-                f"нос/рот {sz.get('midface', 0):.0f}% | контур {sz.get('contour', 0):.0f}%"
-            )
-        if geom.get("face_shape"):
-            lines.append(f"• Форма лица: {geom['face_shape']}")
-        scv = geom.get("skin_cv")
-        if scv:
-            lines.append(
-                f"• CV-контроль кожи ({int(scv['confidence'] * 100)}%): {scv['lighting_note']}"
-            )
-        parts.append("\n".join(lines))
-    if full_text:
-        parts.append(clean_ai_text(full_text))
-    return "\n\n".join(parts)
-# ==============================================================================
-# ЧАСТЬ 3 ИЗ 3: ИНТЕРФЕЙС, ОЧЕРЕДЬ СКАНОВ, ОПЛАТА, ТАРИФЫ, МОДЕРАТОРЫ, ЗАПУСК
-# ==============================================================================
-
-
 def safe_send_message(chat_id, text, **kwargs):
     try:
         return bot.send_message(chat_id, text, **kwargs)
@@ -4592,7 +4471,6 @@ def split_long_html(text, limit=3900):
 
 
 def get_user_priority(user_id, pro_tier):
-    """Чем меньше число, тем выше приоритет в очереди сканов."""
     if is_staff(user_id) or pro_tier == 2:
         return 0
     if pro_tier == 1:
@@ -4680,7 +4558,7 @@ def build_home_text(user_id):
         f"{status_line}\n"
         f"🎯 Активная шкала: <b>{g_label} (1.0–8.0)</b>\n\n"
         "<b>Что умеет бот:</b>\n"
-        "• <b>Анализ анфас</b> — 500-точечная 3D-сетка, 18-парная симметрия, CV-контроль кожи и честная PSL-оценка\n"
+        "• <b>Анализ анфас</b> — 500-точечная 3D-сетка и точная PSL-оценка\n"
         "• <b>Баттл 1 на 1</b> — сравнение 2 фото по всем чертам с короной победителя\n"
         "• <b>Профиль и план роста (PRO)</b> — оценка бокового профиля и персональный план на 30 дней\n\n"
         "<i>Можешь сразу отправить фото анфас или выбрать режим кнопками ниже 👇</i>"
@@ -4918,11 +4796,6 @@ def build_no_scans_kb(user_id):
         )
     kb.add(InlineKeyboardButton("🎁 Ввести промокод", callback_data="menu:promo"))
     return kb
-
-
-# ==============================================================================
-# ЯДРО АНАЛИЗА И ОЧЕРЕДЬ СКАНОВ
-# ==============================================================================
 
 
 def notify_referrer_on_first_scan(user_id):
@@ -5561,11 +5434,6 @@ def _flush_battle_album(media_group_id):
         )
 
 
-# ==============================================================================
-# ОПЛАТА (STARS + CRYPTOBOT)
-# ==============================================================================
-
-
 def on_crypto_invoice_paid(invoice_id, raw_item=None):
     paid_row = mark_crypto_invoice_paid(invoice_id)
     if not paid_row:
@@ -5589,7 +5457,7 @@ def on_crypto_invoice_paid(invoice_id, raw_item=None):
     for adm in ADMIN_IDS:
         safe_send_message(
             adm,
-            f"💰 <b>Оплата CryptoBot #{invoice_id}</b>\n"
+            f"💰 <b>Оплата CryptoBot №{invoice_id}</b>\n"
             f"Юзер: <code>{uid}</code>\n"
             f"Тариф: <b>{html.escape(plan['title'])}</b> ({rub_amount} ₽)"
             + (f"\nПромокод: <code>{html.escape(promo_code)}</code>" if promo_code else ""),
@@ -5671,7 +5539,7 @@ def send_crypto_invoice_for_plan(chat_id, user_id, plan_id):
 
     safe_send_message(
         chat_id,
-        f"🤖 <b>Счёт CryptoBot #{inv['invoice_id']} создан</b>\n\n"
+        f"🤖 <b>Счёт CryptoBot №{inv['invoice_id']} создан</b>\n\n"
         f"Тариф: <b>{html.escape(plan['title'])}</b>\n"
         f"К оплате: <b>{rub_amount} ₽</b> (в USDT / TON / BTC по курсу)\n"
         + (f"Промокод: <code>{html.escape(promo)}</code> (-{pr['discount_pct']}%)\n" if promo else "")
@@ -5679,11 +5547,6 @@ def send_crypto_invoice_for_plan(chat_id, user_id, plan_id):
         parse_mode="HTML",
         reply_markup=kb,
     )
-
-
-# ==============================================================================
-# АДМИН И МОДЕРАТОР-ПАНЕЛЬ + КОМАНДЫ УПРАВЛЕНИЯ
-# ==============================================================================
 
 
 def build_staff_panel(user_id):
@@ -5748,7 +5611,16 @@ def build_stats_text():
             "SELECT COALESCE(SUM(rub_amount), 0), COUNT(*) FROM crypto_payments WHERE status = 'paid'"
         ).fetchone()
 
-    src_counts = {"ref": 0, "promo": 0, "admin": 0, "paid_week": 0, "paid_month": 0, "paid_6m": 0, "paid_life": 0, "paid_other": 0}
+    src_counts = {
+        "ref": 0,
+        "promo": 0,
+        "admin": 0,
+        "paid_week": 0,
+        "paid_month": 0,
+        "paid_6m": 0,
+        "paid_life": 0,
+        "paid_other": 0,
+    }
     for tier, src in pro_rows:
         if src == "ref":
             src_counts["ref"] += 1
@@ -6276,7 +6148,6 @@ def handle_dot_staff_command(message):
         safe_send_message(chat_id, f"✅ Начислено <b>+{amt} сканов</b> пользователю <code>{tid}</code>.", parse_mode="HTML")
         return True
 
-    # ---------------- КОМАНДЫ ТОЛЬКО ДЛЯ ВЛАДЕЛЬЦА ----------------
     if not is_adm:
         safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу бота.")
         return True
@@ -6292,7 +6163,6 @@ def handle_dot_staff_command(message):
         return True
 
     if low.startswith("добавить тариф "):
-        # . добавить тариф id значение зв руб Название [лимит/д]
         parts = body.split()
         if len(parts) < 7:
             safe_send_message(
@@ -6539,11 +6409,6 @@ def handle_dot_staff_command(message):
         return True
 
     return False
-
-
-# ==============================================================================
-# ОБРАБОТЧИКИ КОМАНД, КНОПОК, ПЛАТЕЖЕЙ И ФОТО
-# ==============================================================================
 
 
 @bot.message_handler(commands=["start"])
@@ -7139,8 +7004,8 @@ def handle_callbacks(call):
         for inv_id, pid, _, rub_amt, pay_url, exp_at in invs[:5]:
             p = get_plan_any(pid)
             t_name = p["title"] if p else pid
-            lines.append(f"• #{inv_id} — <b>{html.escape(t_name)}</b> ({rub_amt} ₽, осталось {format_time_left(exp_at)})")
-            kb.add(InlineKeyboardButton(f"🔄 Проверить #{inv_id}", callback_data=f"crypto:check:{inv_id}"))
+            lines.append(f"• №{inv_id} — <b>{html.escape(t_name)}</b> ({rub_amt} ₽, осталось {format_time_left(exp_at)})")
+            kb.add(InlineKeyboardButton(f"🔄 Проверить №{inv_id}", callback_data=f"crypto:check:{inv_id}"))
         kb.add(InlineKeyboardButton("⬅️ К тарифам", callback_data="menu:buy"))
         safe_edit_text("\n".join(lines), chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
         return
@@ -7239,7 +7104,6 @@ def handle_callbacks(call):
         threading.Thread(target=_run_share_card_async, args=(chat_id, uid, ph), daemon=True).start()
         return
 
-    # ---------------- STAFF CALLBACKS ----------------
     if data.startswith("staff:") or data.startswith("model:") or data.startswith("bcast:"):
         if not is_staff(uid):
             safe_answer_cb(call.id, "Нет прав.", show_alert=True)
@@ -7389,7 +7253,6 @@ def handle_media_messages(message):
     if is_user_banned(uid):
         return
 
-    # 1. Рассылка админа с медиа
     if is_admin(uid) and is_awaiting_broadcast(uid):
         with _broadcast_lock:
             _broadcast_state[uid] = {
@@ -7405,7 +7268,6 @@ def handle_media_messages(message):
         safe_send_message(chat_id, "Подтвердить рассылку этого сообщения всем пользователям?", reply_markup=kb)
         return
 
-    # 2. Восстановление БД админом (.db файл)
     if is_admin(uid) and is_awaiting_restore(uid) and getattr(message, "document", None):
         doc = message.document
         fname = (getattr(doc, "file_name", "") or "").lower()
@@ -7456,7 +7318,6 @@ def handle_media_messages(message):
         safe_send_message(chat_id, f"⚠️ {file_err or 'Пришли фото изображением.'}")
         return
 
-    # 3. Режим Баттл 1 на 1 (поддержка альбомов и отправки по одному)
     battle_item, battle_exp = get_awaiting_battle(uid)
     if battle_exp:
         safe_send_message(chat_id, "⏳ Время ожидания баттла истекло — запускаю обычный анализ анфас.")
@@ -7489,7 +7350,6 @@ def handle_media_messages(message):
             start_battle_job(chat_id, uid, battle_item["msg1"], file_id, battle_item["gender"])
             return
 
-    # 4. Режим Бокового профиля (PRO)
     is_prof, prof_exp, prof_gender = pop_awaiting_profile(uid)
     if prof_exp:
         safe_send_message(chat_id, "⏳ Время ожидания профиля истекло — анализирую как обычный анфас.")
@@ -7508,7 +7368,7 @@ def handle_media_messages(message):
     q_len = _scan_queue.qsize()
     prio_tag = "⚡ PRO-приоритет" if priority <= 2 else (f"позиция в очереди: {q_len + 1}" if q_len > 0 else "обработка")
     gender = prof_gender if is_prof else get_user_gender(uid)
-    mode_lbl = "📐 Анализирую боковой профиль PRO..." if is_prof else "🧬 Сканирую 500 точек, симметрию и кожу..."
+    mode_lbl = "📐 Анализирую боковой профиль PRO..." if is_prof else "🧬 Сканирую 500 точек..."
     status_msg = safe_send_message(chat_id, f"<b>{mode_lbl}</b> ({prio_tag})", parse_mode="HTML")
 
     task = {
@@ -7542,7 +7402,6 @@ def handle_text_messages(message):
     if not text:
         return
 
-    # 1. Админская рассылка текстом
     if is_admin(uid) and is_awaiting_broadcast(uid):
         with _broadcast_lock:
             _broadcast_state[uid] = {
@@ -7558,7 +7417,6 @@ def handle_text_messages(message):
         safe_send_message(chat_id, "Подтвердить рассылку этого сообщения всем пользователям?", reply_markup=kb)
         return
 
-    # 2. Смена модели ИИ текстом
     if is_admin(uid) and is_awaiting_model(uid) and not text.startswith("."):
         clear_awaiting_model(uid)
         parsed = parse_models_input(text)
@@ -7569,30 +7427,22 @@ def handle_text_messages(message):
         safe_send_message(chat_id, f"✅ Активные модели обновлены: <code>{html.escape(', '.join(saved))}</code>", parse_mode="HTML")
         return
 
-    # 3. Команды стаффа через точку (`. стата`, `. тарифы`, ...)
     if is_staff(uid) and text.startswith("."):
         if handle_dot_staff_command(message):
             return
 
-    # 4. Ввод промокода
     if is_awaiting_promo(uid):
         clear_awaiting_promo(uid)
         _, _, res_msg = activate_promocode_for_user(uid, text)
         safe_send_message(chat_id, res_msg, parse_mode="HTML", reply_markup=build_main_menu_kb(uid))
         return
 
-    # 5. Обычный текст -> подсказка + главное меню
     safe_send_message(
         chat_id,
         "📸 Отправь <b>фото лица анфас</b> для анализа или выбери нужный раздел в меню:",
         parse_mode="HTML",
         reply_markup=build_main_menu_kb(uid),
     )
-
-
-# ==============================================================================
-# СЕРВИСНЫЕ ПОТОКИ И ЗАПУСК БОТА
-# ==============================================================================
 
 
 def setup_bot_commands():
@@ -7645,6 +7495,33 @@ def main():
     load_plans_from_db()
     load_moderators_from_db()
     is_mediapipe_available()
+
+    try:
+        with db_conn() as conn:
+            c = conn.cursor()
+            c.execute("SELECT value FROM bot_settings WHERE key = 'prices_v2_migrated'")
+            if not c.fetchone():
+                c.execute("UPDATE plans SET stars = 50, rub = 100 WHERE plan_id = 'pack5'")
+                c.execute("UPDATE plans SET stars = 100, rub = 200 WHERE plan_id = 'pack15'")
+                c.execute("UPDATE plans SET stars = 170, rub = 300 WHERE plan_id = 'pro7'")
+                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('prices_v2_migrated', '1')")
+        load_plans_from_db()
+    except Exception as e:
+        log_error(f"prices_v2_migrated: {e}")
+
+    get_font(16, bold=False)
+    get_font(16, bold=True)
+    try:
+        with db_conn() as conn:
+            c = conn.cursor()
+            c.execute("SELECT value FROM bot_settings WHERE key = 'cyrillic_font_fix_v1'")
+            if not c.fetchone():
+                c.execute("UPDATE photo_cache SET card_file_id = '', card_image = NULL, share_file_id = ''")
+                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('cyrillic_font_fix_v1', '1')")
+                print("[Fonts] Кэш старых карточек очищен для перерисовки с кириллицей.")
+    except Exception as e:
+        log_error(f"cyrillic_font_fix_v1: {e}")
+
     setup_bot_commands()
 
     for idx in range(SCAN_WORKERS):
