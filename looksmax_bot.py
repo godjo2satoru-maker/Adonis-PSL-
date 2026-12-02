@@ -218,30 +218,39 @@ REF_MILESTONES = [
     (35, 30),
 ]
 
-PLANS = {
+DEFAULT_PLANS = {
     "pack5": {
         "title": "⚡ 5 сканов",
         "desc": "Пакет из 5 сканов внешности (не сгорают)",
-        "stars": 30,
-        "rub": 50,
+        "stars": 50,
+        "rub": 100,
         "type": "pack",
         "amount": 5,
+        "daily_limit": 0,
+        "sort_order": 10,
+        "is_active": 1,
     },
     "pack15": {
         "title": "🔥 15 сканов",
         "desc": "Выгодный пакет из 15 сканов внешности (не сгорают)",
-        "stars": 70,
-        "rub": 129,
+        "stars": 100,
+        "rub": 200,
         "type": "pack",
         "amount": 15,
+        "daily_limit": 0,
+        "sort_order": 20,
+        "is_active": 1,
     },
     "pro7": {
         "title": "✨ PRO на неделю",
         "desc": f"До {PRO7_DAILY_LIMIT} сканов/день, анализ профиля, план роста и повышенный приоритет на {PRO7_DAYS} дней",
-        "stars": 120,
-        "rub": 250,
+        "stars": 170,
+        "rub": 300,
         "type": "pro7",
         "amount": PRO7_DAYS,
+        "daily_limit": PRO7_DAILY_LIMIT,
+        "sort_order": 30,
+        "is_active": 1,
     },
     "pro30": {
         "title": f"👑 PRO на {PRO30_DAYS} дней",
@@ -250,6 +259,9 @@ PLANS = {
         "rub": 500,
         "type": "pro30",
         "amount": PRO30_DAYS,
+        "daily_limit": PRO30_DAILY_LIMIT,
+        "sort_order": 40,
+        "is_active": 1,
     },
     "pro180": {
         "title": "🌟 PRO на 6 месяцев",
@@ -258,6 +270,9 @@ PLANS = {
         "rub": 1000,
         "type": "pro30",
         "amount": PRO180_DAYS,
+        "daily_limit": PRO30_DAILY_LIMIT,
+        "sort_order": 50,
+        "is_active": 1,
     },
     "pro_life": {
         "title": "💎 PRO Навсегда",
@@ -266,8 +281,16 @@ PLANS = {
         "rub": 2000,
         "type": "pro_life",
         "amount": 0,
+        "daily_limit": PRO_LIFE_DAILY_LIMIT,
+        "sort_order": 60,
+        "is_active": 1,
     },
 }
+
+_plans_lock = threading.Lock()
+PLANS = {k: dict(v) for k, v in DEFAULT_PLANS.items()}
+_mods_lock = threading.Lock()
+_moderators = set()
 
 MAX_IMAGE_FILE_SIZE = 15 * 1024 * 1024
 MAX_DB_RESTORE_SIZE = 50 * 1024 * 1024
@@ -356,6 +379,21 @@ def format_time_left(expires_at):
     return f"{mins}м"
 
 
+def format_duration_human(seconds):
+    sec = max(60, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    parts = []
+    if days > 0:
+        parts.append(f"{days} дн.")
+    if hours > 0:
+        parts.append(f"{hours} ч.")
+    if mins > 0 and days == 0:
+        parts.append(f"{mins} мин.")
+    return " ".join(parts) if parts else "1 мин."
+
+
 def is_channel_bonus_enabled():
     if not CHANNEL_ID:
         return False
@@ -391,9 +429,18 @@ def is_admin(user_id):
     return user_id in ADMIN_IDS
 
 
+def is_moderator(user_id):
+    with _mods_lock:
+        return user_id in _moderators
+
+
+def is_staff(user_id):
+    return is_admin(user_id) or is_moderator(user_id)
+
+
 def check_rate_limit(user_id, action, min_interval=1.5, max_per_min=18):
     global _rate_last_prune
-    if is_admin(user_id):
+    if is_staff(user_id):
         return True
     now = time.time()
     key = (user_id, action)
@@ -638,6 +685,7 @@ def init_db():
                 pro_tier INTEGER DEFAULT 0,
                 pro_until INTEGER DEFAULT 0,
                 pro_source TEXT DEFAULT '',
+                pro_daily_limit INTEGER DEFAULT 0,
                 is_adult INTEGER DEFAULT 0,
                 is_banned INTEGER DEFAULT 0,
                 referred_by INTEGER DEFAULT NULL,
@@ -746,6 +794,7 @@ def init_db():
                 used_count INTEGER DEFAULT 0,
                 expires_at INTEGER DEFAULT 0,
                 is_active INTEGER DEFAULT 1,
+                extra_data TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -758,6 +807,33 @@ def init_db():
                 user_id INTEGER NOT NULL,
                 used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (code, user_id)
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS plans (
+                plan_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                desc TEXT DEFAULT '',
+                stars INTEGER NOT NULL,
+                rub INTEGER NOT NULL,
+                plan_type TEXT NOT NULL,
+                amount INTEGER DEFAULT 0,
+                daily_limit INTEGER DEFAULT 0,
+                sort_order INTEGER DEFAULT 100,
+                is_active INTEGER DEFAULT 1
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS moderators (
+                user_id INTEGER PRIMARY KEY,
+                added_by INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -841,6 +917,8 @@ def restore_db_from_file(src_path):
     init_db()
     ensure_user_columns()
     load_active_models_from_db()
+    load_plans_from_db()
+    load_moderators_from_db()
 
     with db_conn() as conn:
         c = conn.cursor()
@@ -910,6 +988,271 @@ def reset_model_cooldowns():
         _pair_blocked_until.clear()
 
 
+def seed_default_plans_if_empty():
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM plans")
+        if c.fetchone()[0] > 0:
+            return
+        for pid, p in DEFAULT_PLANS.items():
+            c.execute(
+                """
+                INSERT OR IGNORE INTO plans (
+                    plan_id, title, desc, stars, rub, plan_type,
+                    amount, daily_limit, sort_order, is_active
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid,
+                    p["title"],
+                    p["desc"],
+                    int(p["stars"]),
+                    int(p["rub"]),
+                    p["type"],
+                    int(p["amount"]),
+                    int(p.get("daily_limit", 0)),
+                    int(p.get("sort_order", 100)),
+                    int(p.get("is_active", 1)),
+                ),
+            )
+
+
+def load_plans_from_db():
+    seed_default_plans_if_empty()
+    loaded = {}
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT plan_id, title, COALESCE(desc, ''), stars, rub, plan_type,
+                   COALESCE(amount, 0), COALESCE(daily_limit, 0),
+                   COALESCE(sort_order, 100), COALESCE(is_active, 1)
+            FROM plans
+            WHERE COALESCE(is_active, 1) = 1
+            ORDER BY sort_order ASC, plan_id ASC
+            """
+        )
+        for row in c.fetchall():
+            loaded[row[0]] = {
+                "title": row[1],
+                "desc": row[2],
+                "stars": int(row[3]),
+                "rub": int(row[4]),
+                "type": row[5],
+                "amount": int(row[6]),
+                "daily_limit": int(row[7]),
+                "sort_order": int(row[8]),
+                "is_active": int(row[9]),
+            }
+    with _plans_lock:
+        PLANS.clear()
+        PLANS.update(loaded)
+    return dict(loaded)
+
+
+def get_all_plans_db():
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT plan_id, title, COALESCE(desc, ''), stars, rub, plan_type,
+                   COALESCE(amount, 0), COALESCE(daily_limit, 0),
+                   COALESCE(sort_order, 100), COALESCE(is_active, 1)
+            FROM plans
+            ORDER BY sort_order ASC, plan_id ASC
+            """
+        )
+        rows = c.fetchall()
+    result = {}
+    for row in rows:
+        result[row[0]] = {
+            "title": row[1],
+            "desc": row[2],
+            "stars": int(row[3]),
+            "rub": int(row[4]),
+            "type": row[5],
+            "amount": int(row[6]),
+            "daily_limit": int(row[7]),
+            "sort_order": int(row[8]),
+            "is_active": int(row[9]),
+        }
+    return result
+
+
+def get_plan_any(plan_id):
+    pid = (plan_id or "").strip().lower()
+    if not pid:
+        return None
+    if pid in PLANS:
+        return PLANS[pid]
+    all_p = get_all_plans_db()
+    if pid in all_p:
+        return all_p[pid]
+    return DEFAULT_PLANS.get(pid)
+
+
+def upsert_plan_db(
+    plan_id,
+    title,
+    stars,
+    rub,
+    plan_type,
+    amount=0,
+    daily_limit=0,
+    desc="",
+    sort_order=None,
+    is_active=1,
+):
+    pid = re.sub(r"[^a-z0-9_]", "", (plan_id or "").strip().lower())[:24]
+    if not pid:
+        raise ValueError("Некорректный ID тарифа (используй латиницу/цифры/_).")
+    stars = max(1, int(stars))
+    rub = max(1, int(rub))
+    amount = max(0, int(amount))
+    daily_limit = max(0, int(daily_limit))
+
+    with db_conn() as conn:
+        c = conn.cursor()
+        if sort_order is None:
+            c.execute("SELECT sort_order FROM plans WHERE plan_id = ?", (pid,))
+            ex = c.fetchone()
+            if ex:
+                sort_order = int(ex[0])
+            else:
+                c.execute("SELECT COALESCE(MAX(sort_order), 60) + 10 FROM plans")
+                sort_order = int(c.fetchone()[0])
+
+        if not desc:
+            if plan_type == "pack":
+                desc = f"Пакет из {amount} сканов внешности (не сгорают)"
+            elif plan_type == "pro_life":
+                dl = daily_limit or PRO_LIFE_DAILY_LIMIT
+                desc = f"До {dl} сканов/день, анализ профиля, топ-приоритет и все функции навсегда"
+            elif plan_type == "pro_hours":
+                dl = daily_limit or PRO30_DAILY_LIMIT
+                desc = f"До {dl} сканов/день, анализ профиля, план роста и приоритет на {amount} ч."
+            else:
+                dl = daily_limit or (PRO7_DAILY_LIMIT if plan_type == "pro7" else PRO30_DAILY_LIMIT)
+                desc = f"До {dl} сканов/день, анализ профиля, план роста и приоритет на {amount} дн."
+
+        c.execute(
+            """
+            INSERT OR REPLACE INTO plans (
+                plan_id, title, desc, stars, rub, plan_type,
+                amount, daily_limit, sort_order, is_active
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (pid, title.strip()[:64], desc.strip()[:240], stars, rub, plan_type, amount, daily_limit, int(sort_order), int(is_active)),
+        )
+    load_plans_from_db()
+    return pid
+
+
+def update_plan_prices_db(plan_id, stars=None, rub=None, title=None, daily_limit=None, desc=None):
+    pid = (plan_id or "").strip().lower()
+    all_p = get_all_plans_db()
+    if pid not in all_p:
+        return False
+    cur = all_p[pid]
+    new_stars = max(1, int(stars)) if stars is not None else cur["stars"]
+    new_rub = max(1, int(rub)) if rub is not None else cur["rub"]
+    new_title = title.strip()[:64] if title else cur["title"]
+    new_dl = max(0, int(daily_limit)) if daily_limit is not None else cur["daily_limit"]
+    new_desc = desc.strip()[:240] if desc else cur["desc"]
+    with db_conn() as conn:
+        conn.cursor().execute(
+            """
+            UPDATE plans
+            SET stars = ?, rub = ?, title = ?, daily_limit = ?, desc = ?
+            WHERE plan_id = ?
+            """,
+            (new_stars, new_rub, new_title, new_dl, new_desc, pid),
+        )
+    load_plans_from_db()
+    return True
+
+
+def delete_plan_db(plan_id):
+    pid = (plan_id or "").strip().lower()
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("DELETE FROM plans WHERE plan_id = ?", (pid,))
+        deleted = c.rowcount > 0
+    if deleted:
+        load_plans_from_db()
+    return deleted
+
+
+def toggle_plan_active_db(plan_id, is_active):
+    pid = (plan_id or "").strip().lower()
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("UPDATE plans SET is_active = ? WHERE plan_id = ?", (1 if is_active else 0, pid))
+        updated = c.rowcount > 0
+    if updated:
+        load_plans_from_db()
+    return updated
+
+
+def reset_plans_to_default_db():
+    with db_conn() as conn:
+        conn.cursor().execute("DELETE FROM plans")
+    return load_plans_from_db()
+
+
+def load_moderators_from_db():
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT user_id FROM moderators")
+        ids = {int(row[0]) for row in c.fetchall()}
+    with _mods_lock:
+        _moderators.clear()
+        _moderators.update(ids)
+    return set(ids)
+
+
+def add_moderator_db(target_id, added_by=0):
+    uid = int(target_id)
+    ensure_user(uid)
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO moderators (user_id, added_by) VALUES (?, ?)",
+            (uid, int(added_by)),
+        )
+        added = c.rowcount > 0
+    with _mods_lock:
+        _moderators.add(uid)
+    return added
+
+
+def remove_moderator_db(target_id):
+    uid = int(target_id)
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("DELETE FROM moderators WHERE user_id = ?", (uid,))
+        removed = c.rowcount > 0
+    with _mods_lock:
+        _moderators.discard(uid)
+    return removed
+
+
+def list_moderators_db():
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT m.user_id, COALESCE(u.username, ''), COALESCE(u.first_name, ''), m.created_at
+            FROM moderators m
+            LEFT JOIN users u ON u.user_id = m.user_id
+            ORDER BY m.created_at ASC
+            """
+        )
+        return c.fetchall()
+
+
 def ensure_user_columns():
     with db_conn() as conn:
         cursor = conn.cursor()
@@ -930,6 +1273,7 @@ def ensure_user_columns():
             ("pro_tier", "INTEGER DEFAULT 0"),
             ("pro_until", "INTEGER DEFAULT 0"),
             ("pro_source", "TEXT DEFAULT ''"),
+            ("pro_daily_limit", "INTEGER DEFAULT 0"),
             ("scans_count", "INTEGER DEFAULT 0"),
             ("best_score", "REAL DEFAULT 0.0"),
             ("last_score", "REAL DEFAULT 0.0"),
@@ -1072,6 +1416,13 @@ def ensure_user_columns():
                 "ALTER TABLE payment_requests ADD COLUMN rub_amount INTEGER DEFAULT 0"
             )
 
+        cursor.execute("PRAGMA table_info(promocodes)")
+        promo_cols = {row[1] for row in cursor.fetchall()}
+        if "extra_data" not in promo_cols:
+            cursor.execute(
+                "ALTER TABLE promocodes ADD COLUMN extra_data TEXT DEFAULT ''"
+            )
+
 
 def ensure_user(user_id, username="", first_name=""):
     uname = (username or "").lstrip("@").lower()
@@ -1144,6 +1495,10 @@ def format_pro_source(source, pro_tier=0):
     key = (source or "").strip().lower()
     if key in PRO_SOURCE_LABELS:
         return PRO_SOURCE_LABELS[key]
+    if key:
+        plan = get_plan_any(key)
+        if plan:
+            return f"💳 {plan['title']}"
     if pro_tier == 2:
         return "💎 Навсегда"
     if pro_tier == 3:
@@ -1463,7 +1818,7 @@ def get_user_access(user_id):
             pro_tier = 0
             pro_until = 0
             cursor.execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '' WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0 WHERE user_id = ?",
                 (user_id,),
             )
 
@@ -1480,73 +1835,116 @@ def get_pro_daily_limit_for_tier(pro_tier):
     return 0
 
 
+def get_user_pro_daily_limit(user_id, pro_tier):
+    base_limit = get_pro_daily_limit_for_tier(pro_tier)
+    if pro_tier <= 0:
+        return 0
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(pro_daily_limit, 0) FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+    custom = int(row[0]) if row and row[0] else 0
+    return custom if custom > 0 else base_limit
+
+
 def get_pro_remaining_today(user_id, pro_tier):
-    limit = get_pro_daily_limit_for_tier(pro_tier)
+    limit = get_user_pro_daily_limit(user_id, pro_tier)
     if limit <= 0:
         return 0
     today = get_today_str()
-    with db_conn() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT daily_used, daily_reset_date FROM users WHERE user_id = ?",
-            (user_id,),
-        )
-        row = cursor.fetchone()
-        if not row or (row[1] or "") != today:
-            return limit
-        return max(0, limit - (row[0] or 0))
-
-
-def set_user_adult(user_id):
+def grant_pro_seconds_to_user(user_id, duration_sec, source="admin", tier=1, daily_limit=0):
+    """Выдаёт или продлевает срочный PRO на точное количество секунд."""
     ensure_user(user_id)
+    now = int(time.time())
+    sec = max(60, int(duration_sec))
+    dl = max(0, int(daily_limit))
+
     with db_conn() as conn:
-        conn.cursor().execute(
-            "UPDATE users SET is_adult = 1 WHERE user_id = ?",
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0),
+                   LOWER(COALESCE(pro_source, '')), COALESCE(pro_daily_limit, 0)
+            FROM users WHERE user_id = ?
+            """,
             (user_id,),
         )
+        row = c.fetchone()
+        cur_tier = int(row[0]) if row else 0
+        cur_until = int(row[1]) if row else 0
+        cur_source = row[2] if row else ""
+        cur_dl = int(row[3]) if row else 0
+
+        if cur_tier == 2:
+            return False, 0
+
+        is_active_timed = cur_tier in (1, 3) and cur_until > now
+        base = max(now, cur_until) if is_active_timed else now
+        new_until = base + sec
+
+        # Не понижаем дневной лимит, если уже активен более высокий PRO
+        eff_cur_dl = cur_dl if cur_dl > 0 else get_pro_daily_limit_for_tier(cur_tier)
+        eff_new_dl = dl if dl > 0 else get_pro_daily_limit_for_tier(tier)
+        if is_active_timed and eff_cur_dl > eff_new_dl:
+            final_tier = cur_tier
+            final_dl = cur_dl
+        else:
+            final_tier = tier
+            final_dl = dl
+
+        paid_sources = {"pro7", "pro30", "pro180"} | set(PLANS.keys())
+        keep_paid = is_active_timed and cur_source in paid_sources and source in ("ref", "promo", "admin")
+        final_source = cur_source if keep_paid else source
+
+        c.execute(
+            """
+            UPDATE users
+            SET is_premium = 1, pro_tier = ?, pro_until = ?, pro_source = ?, pro_daily_limit = ?
+            WHERE user_id = ?
+            """,
+            (final_tier, new_until, final_source, final_dl, user_id),
+        )
+    return True, new_until
 
 
 def apply_plan_to_user(user_id, plan_id):
-    plan = PLANS[plan_id]
+    plan = get_plan_any(plan_id)
+    if not plan:
+        return
     ensure_user(user_id)
-    now = int(time.time())
+    ptype = plan["type"]
+    custom_dl = int(plan.get("daily_limit") or 0)
 
-    with db_conn() as conn:
-        cursor = conn.cursor()
-        if plan["type"] == "pro_life":
-            cursor.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'pro_life' WHERE user_id = ?",
-                (user_id,),
+    if ptype == "pro_life":
+        with db_conn() as conn:
+            conn.cursor().execute(
+                """
+                UPDATE users
+                SET is_premium = 1, pro_tier = 2, pro_until = 0,
+                    pro_source = ?, pro_daily_limit = ?
+                WHERE user_id = ?
+                """,
+                (plan_id, custom_dl, user_id),
             )
-        elif plan["type"] in ("pro30", "pro7"):
-            cursor.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '') FROM users WHERE user_id = ?",
-                (user_id,),
-            )
-            row = cursor.fetchone()
-            cur_tier = row[0] if row else 0
-            cur_until = row[1] if row else 0
-            cur_source = (row[2] or "").strip().lower() if row else ""
-            if cur_tier == 2:
-                return
-            base = max(now, cur_until) if cur_tier in (1, 3) else now
-            new_until = base + plan["amount"] * 86400
-            if plan["type"] == "pro7":
-                # Если уже активен более высокий PRO (15/день), продлеваем срок без понижения лимита
-                keep_higher = cur_tier == 1 and cur_until > now
-                new_tier = 1 if keep_higher else 3
-                new_source = cur_source if (keep_higher and cur_source in ("pro30", "pro180")) else "pro7"
-            else:
-                new_tier = 1
-                new_source = plan_id
-            cursor.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = ?, pro_until = ?, pro_source = ? WHERE user_id = ?",
-                (new_tier, new_until, new_source, user_id),
-            )
-        else:
-            cursor.execute(
+    elif ptype in ("pro30", "pro7", "pro_days", "pro_hours"):
+        dur_sec = (
+            max(1, int(plan["amount"])) * 3600
+            if ptype == "pro_hours"
+            else max(1, int(plan["amount"])) * 86400
+        )
+        target_tier = 3 if ptype == "pro7" else 1
+        grant_pro_seconds_to_user(
+            user_id,
+            dur_sec,
+            source=plan_id,
+            tier=target_tier,
+            daily_limit=custom_dl,
+        )
+    else:
+        with db_conn() as conn:
+            conn.cursor().execute(
                 "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
-                (plan["amount"], user_id),
+                (max(1, int(plan["amount"])), user_id),
             )
 
 
@@ -1932,28 +2330,74 @@ def calc_discounted_price(amount, discount_pct):
 
 
 def parse_promo_reward_token(tok):
+    """Парсит награду промокода. Возвращает (promo_type, value, extra_data):
+    - 15% -> ('discount', 15, '')
+    - 5сканов / 5s -> ('scans', 5, '')
+    - навсегда / pro_life -> ('pro_life', 0, '')
+    - тариф:pro7 / plan:pro180 -> ('plan', 0, 'pro7')
+    - 3pro / pro30м / прем2ч / pro7д / 12ч / 3д / 1нед / 2мес -> ('pro_sec', seconds, '')
+    """
     s = (tok or "").strip().lower()
+    if not s:
+        return None, 0, ""
+
     m_pct = re.fullmatch(r"(\d{1,2})%", s)
     if m_pct:
         val = int(m_pct.group(1))
-        return ("discount", val) if 1 <= val <= 90 else (None, 0)
+        return ("discount", val, "") if 1 <= val <= 95 else (None, 0, "")
 
     m_scans = re.fullmatch(r"(\d{1,4})(?:скан(?:а|ов)?|scans?|s)", s)
     if m_scans:
         val = int(m_scans.group(1))
-        return ("scans", val) if 1 <= val <= 1000 else (None, 0)
+        return ("scans", val, "") if 1 <= val <= 5000 else (None, 0, "")
 
-    m_pro = re.fullmatch(r"(\d{1,4})(?:pro|про|дн(?:я|ей)?|d)", s)
-    if m_pro:
-        val = int(m_pro.group(1))
-        return ("pro_days", val) if 1 <= val <= 3650 else (None, 0)
+    if s in ("навсегда", "пронавсегда", "премнавсегда", "pro_life", "prolife", "life", "forever", "vip_life"):
+        return "pro_life", 0, ""
 
-    return None, 0
+    m_plan = re.fullmatch(r"(?:тариф|plan)[:=_]([a-z0-9_]{2,24})", s)
+    if m_plan:
+        pid = m_plan.group(1)
+        if get_plan_any(pid):
+            return "plan", 0, pid
+        return None, 0, ""
+
+    m_pro_legacy = re.fullmatch(r"(\d{1,4})(?:pro|про|прем)", s)
+    if m_pro_legacy:
+        val = int(m_pro_legacy.group(1))
+        if 1 <= val <= 3650:
+            return "pro_sec", val * 86400, ""
+        return None, 0, ""
+
+    m_pro_dur = re.fullmatch(
+        r"(?:(?:pro|про|прем|vip)[:_\-]?)?(\d{1,5})(м|мин|m|min|ч|час|часа|часов|h|hr|д|дн|дня|дней|d|day|days|н|нед|недели|недель|w|week|weeks|мес|месяц|месяца|месяцев|mo|mon|month|months)",
+        s,
+    )
+    if m_pro_dur:
+        val = int(m_pro_dur.group(1))
+        unit = m_pro_dur.group(2)
+        if val <= 0:
+            return None, 0, ""
+        if unit in ("м", "мин", "m", "min"):
+            secs = val * 60
+        elif unit in ("ч", "час", "часа", "часов", "h", "hr"):
+            secs = val * 3600
+        elif unit in ("н", "нед", "недели", "недель", "w", "week", "weeks"):
+            secs = val * 7 * 86400
+        elif unit in ("мес", "месяц", "месяца", "месяцев", "mo", "mon", "month", "months"):
+            secs = val * 30 * 86400
+        else:
+            secs = val * 86400
+        return "pro_sec", min(secs, 3650 * 86400), ""
+
+    return None, 0, ""
 
 
 def parse_promo_duration_token(tok):
     s = (tok or "").strip().lower()
-    m = re.fullmatch(r"(\d{1,5})(м|мин|m|min|ч|час|часа|часов|h|hr|д|дн|дня|дней|d|day|days)", s)
+    m = re.fullmatch(
+        r"(\d{1,5})(м|мин|m|min|ч|час|часа|часов|h|hr|д|дн|дня|дней|d|day|days|н|нед|w|week|мес|mo|month)",
+        s,
+    )
     if not m:
         return None
     val = int(m.group(1))
@@ -1964,20 +2408,31 @@ def parse_promo_duration_token(tok):
         secs = val * 60
     elif unit in ("ч", "час", "часа", "часов", "h", "hr"):
         secs = val * 3600
+    elif unit in ("н", "нед", "w", "week"):
+        secs = val * 7 * 86400
+    elif unit in ("мес", "mo", "month"):
+        secs = val * 30 * 86400
     else:
         secs = val * 86400
     return min(secs, 3650 * 86400)
 
 
-def format_promo_reward(promo_type, value):
+def format_promo_reward(promo_type, value, extra_data=""):
     if promo_type == "discount":
         return f"скидка {value}%"
     if promo_type == "scans":
         return f"+{value} сканов"
+    if promo_type == "pro_life":
+        return "PRO Навсегда"
+    if promo_type == "pro_sec":
+        return f"PRO на {format_duration_human(value)}"
+    if promo_type == "plan":
+        plan = get_plan_any(extra_data)
+        return f"тариф «{plan['title']}»" if plan else f"тариф {extra_data}"
     return f"PRO на {value} дн."
 
 
-def create_promocode_db(code, promo_type, value, max_uses=0, duration_sec=0):
+def create_promocode_db(code, promo_type, value, max_uses=0, duration_sec=0, extra_data=""):
     code_up = code.strip().upper()
     expires_at = int(time.time()) + duration_sec if duration_sec > 0 else 0
     with db_conn() as conn:
@@ -1986,11 +2441,12 @@ def create_promocode_db(code, promo_type, value, max_uses=0, duration_sec=0):
         c.execute(
             """
             INSERT OR REPLACE INTO promocodes (
-                code, promo_type, value, max_uses, used_count, expires_at, is_active, created_at
+                code, promo_type, value, max_uses, used_count,
+                expires_at, is_active, extra_data, created_at
             )
-            VALUES (?, ?, ?, ?, 0, ?, 1, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, 0, ?, 1, ?, CURRENT_TIMESTAMP)
             """,
-            (code_up, promo_type, int(value), int(max_uses), expires_at),
+            (code_up, promo_type, int(value), int(max_uses), expires_at, (extra_data or "").strip()),
         )
     return expires_at
 
@@ -2010,7 +2466,8 @@ def list_promocodes_db(limit=25):
         c = conn.cursor()
         c.execute(
             """
-            SELECT code, promo_type, value, max_uses, used_count, expires_at, is_active
+            SELECT code, promo_type, value, max_uses, used_count,
+                   expires_at, is_active, COALESCE(extra_data, '')
             FROM promocodes
             ORDER BY is_active DESC, created_at DESC
             LIMIT ?
@@ -2107,7 +2564,16 @@ def get_user_active_discount(user_id, ignore_active_crypto=False):
 
 
 def get_plan_pricing(plan_id, user_id=None, explicit_promo=None, ignore_active_crypto=False):
-    plan = PLANS[plan_id]
+    plan = get_plan_any(plan_id)
+    if not plan:
+        return {
+            "stars": 0,
+            "rub": 0,
+            "orig_stars": 0,
+            "orig_rub": 0,
+            "promo_code": "",
+            "discount_pct": 0,
+        }
     promo_code, pct = "", 0
     if explicit_promo is not None:
         if explicit_promo and user_id is not None:
@@ -2155,7 +2621,8 @@ def activate_promocode_for_user(user_id, raw_code):
         c = conn.cursor()
         c.execute(
             """
-            SELECT promo_type, value, max_uses, used_count, expires_at, is_active
+            SELECT promo_type, value, max_uses, used_count,
+                   expires_at, is_active, COALESCE(extra_data, '')
             FROM promocodes WHERE code = ?
             """,
             (code,),
@@ -2164,7 +2631,7 @@ def activate_promocode_for_user(user_id, raw_code):
         if not row:
             return False, "", "❌ Промокод не найден."
 
-        ptype, val, max_uses, used_cnt, exp_at, is_act = row
+        ptype, val, max_uses, used_cnt, exp_at, is_act, extra_data = row
         if not is_act:
             return False, "", "❌ Этот промокод больше не активен."
         if exp_at > 0 and now >= exp_at:
@@ -2197,34 +2664,65 @@ def activate_promocode_for_user(user_id, raw_code):
                 f"На баланс начислено <b>+{val} сканов</b>.",
             )
 
-        if ptype == "pro_days":
-            c.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), COALESCE(pro_source, '') FROM users WHERE user_id = ?",
-                (user_id,),
-            )
+        if ptype == "pro_life":
+            c.execute("SELECT COALESCE(pro_tier, 0) FROM users WHERE user_id = ?", (user_id,))
             urow = c.fetchone()
-            cur_tier = urow[0] if urow else 0
-            cur_until = urow[1] if urow else 0
-            cur_source = (urow[2] or "").strip().lower() if urow else ""
-            if cur_tier == 2:
+            if urow and int(urow[0]) == 2:
                 return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
-
-            had_active_paid = cur_tier in (1, 3) and cur_until > now and cur_source in ("pro7", "pro30", "pro180")
-            new_source = cur_source if had_active_paid else "promo"
-            base = max(now, cur_until) if cur_tier in (1, 3) else now
-            new_until = base + val * 86400
             c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
             c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
             c.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 1, pro_until = ?, pro_source = ? WHERE user_id = ?",
-                (new_until, new_source, user_id),
+                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'promo', pro_daily_limit = 0 WHERE user_id = ?",
+                (user_id,),
             )
             return (
                 True,
-                "pro_days",
+                "pro_life",
                 f"🎉 Промокод <code>{html.escape(code)}</code> активирован!\n"
-                f"Выдан <b>PRO на {val} дн.</b> (до {format_date_from_ts(new_until)}).",
+                f"Выдан <b>💎 PRO Навсегда</b> ({PRO_LIFE_DAILY_LIMIT} сканов/день и все функции).",
             )
+
+        if ptype in ("pro_days", "pro_sec"):
+            c.execute("SELECT COALESCE(pro_tier, 0) FROM users WHERE user_id = ?", (user_id,))
+            urow = c.fetchone()
+            if urow and int(urow[0]) == 2:
+                return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
+            dur_sec = int(val) if ptype == "pro_sec" else int(val) * 86400
+            c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
+            c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+        elif ptype == "plan":
+            target_plan = get_plan_any(extra_data)
+            if not target_plan:
+                return False, "", "⚠️ Тариф этого промокода был удалён."
+            if target_plan["type"] in ("pro7", "pro30", "pro_days", "pro_hours", "pro_life"):
+                c.execute("SELECT COALESCE(pro_tier, 0) FROM users WHERE user_id = ?", (user_id,))
+                urow = c.fetchone()
+                if urow and int(urow[0]) == 2:
+                    return False, "", "💎 У тебя уже активен <b>PRO Навсегда</b> — этот промокод не нужен."
+            c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
+            c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
+        else:
+            return False, "", "⚠️ Неизвестный тип промокода."
+
+    if ptype in ("pro_days", "pro_sec"):
+        dur_sec = int(val) if ptype == "pro_sec" else int(val) * 86400
+        _, new_until = grant_pro_seconds_to_user(user_id, dur_sec, source="promo", tier=1)
+        return (
+            True,
+            ptype,
+            f"🎉 Промокод <code>{html.escape(code)}</code> активирован!\n"
+            f"Выдан <b>PRO на {format_duration_human(dur_sec)}</b> (до {format_datetime_from_ts(new_until)}).",
+        )
+
+    if ptype == "plan":
+        target_plan = get_plan_any(extra_data)
+        apply_plan_to_user(user_id, extra_data)
+        return (
+            True,
+            "plan",
+            f"🎉 Промокод <code>{html.escape(code)}</code> активирован!\n"
+            f"Активирован тариф: <b>{html.escape(target_plan['title'])}</b>.",
+        )
 
     return False, "", "⚠️ Не удалось активировать промокод."
 
@@ -2517,6 +3015,339 @@ def _align_landmarks_3d(lms_3d, w, h, transform_matrix=None):
     return rpts, re_c, le_c, pose
 
 
+def _box_blur_2d(arr, k=5):
+    """Быстрое O(N) сглаживание 2D-массива через интегральное изображение (без OpenCV)."""
+    r = k // 2
+    if r <= 0 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return arr.copy()
+    p = np.pad(arr.astype(np.float64), ((r, r), (r, r)), mode="edge")
+    cs = np.zeros((p.shape[0] + 1, p.shape[1] + 1), dtype=np.float64)
+    cs[1:, 1:] = np.cumsum(np.cumsum(p, axis=0), axis=1)
+    hh, ww = arr.shape
+    out = (
+        cs[k : k + hh, k : k + ww]
+        - cs[0:hh, k : k + ww]
+        - cs[k : k + hh, 0:ww]
+        + cs[0:hh, 0:ww]
+    ) / float(k * k)
+    return out.astype(np.float32)
+
+
+def _extract_poly_roi(img_np, lms_px, indices):
+    h, w = img_np.shape[:2]
+    pts = [(lms_px[i][0], lms_px[i][1]) for i in indices if i < len(lms_px)]
+    if len(pts) < 3:
+        return None, None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0 = max(0, int(math.floor(min(xs))))
+    y0 = max(0, int(math.floor(min(ys))))
+    x1 = min(w, int(math.ceil(max(xs))) + 1)
+    y1 = min(h, int(math.ceil(max(ys))) + 1)
+    if (x1 - x0) < 8 or (y1 - y0) < 6:
+        return None, None
+    patch = img_np[y0:y1, x0:x1].astype(np.float32)
+    local_pts = [(px - x0, py - y0) for px, py in pts]
+    mask_img = Image.new("L", (x1 - x0, y1 - y0), 0)
+    ImageDraw.Draw(mask_img).polygon(local_pts, fill=255)
+    mask = np.array(mask_img) > 0
+    if int(mask.sum()) < 24:
+        return None, None
+    return patch, mask
+
+
+def _filter_skin_mask(patch, base_mask):
+    """Отсекает блики, глубокую тень и волосы (чёлку), оставляя чистую кожу."""
+    r = patch[:, :, 0]
+    g = patch[:, :, 1]
+    b = patch[:, :, 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+    skin_m = base_mask & (y >= 32.0) & (y <= 244.0) & (cb >= 72.0) & (cb <= 136.0) & (cr >= 126.0) & (cr <= 182.0)
+    if int(skin_m.sum()) >= max(24, int(base_mask.sum() * 0.30)):
+        return skin_m
+    # При сильном цветном освещении (неон/лампа) оставляем фильтр только по яркости
+    lum_m = base_mask & (y >= 28.0) & (y <= 246.0)
+    return lum_m if int(lum_m.sum()) >= 20 else base_mask
+
+
+def _analyze_skin_cv(img_np, lms_norm, pose):
+    """Объективный CV-анализ кожи по 5 анатомическим зонам (верхние щёки выше линии щетины,
+    центр лба и подглазничные зоны) с компенсацией освещения и шума матрицы."""
+    try:
+        h, w = img_np.shape[:2]
+        if w < 120 or h < 120 or len(lms_norm) < 468:
+            return None
+        lms_px = [(x * w, y * h) for (x, y) in lms_norm]
+
+        # Контуры зон в порядке обхода (исключают глаза, брови, губы и зону бороды)
+        roi_specs = {
+            "cheek_l": [117, 118, 119, 120, 100, 205, 50, 123],
+            "cheek_r": [346, 347, 348, 349, 329, 425, 280, 352],
+            "forehead": [109, 10, 338, 337, 336, 9, 107, 108],
+            "ue_l": [226, 25, 110, 24, 23, 22, 26, 112, 120, 119, 118, 117],
+            "ue_r": [446, 255, 339, 254, 253, 252, 256, 341, 349, 348, 347, 346],
+        }
+
+        skin_stats = {}
+        total_skin_px = 0
+        rough_vals, blemish_vals, color_var_vals, lum_vals, noise_vals = [], [], [], [], []
+        cheek_a_medians = []
+
+        for key in ("cheek_l", "cheek_r", "forehead"):
+            patch, base_m = _extract_poly_roi(img_np, lms_px, roi_specs[key])
+            if patch is None:
+                continue
+            mask = _filter_skin_mask(patch, base_m)
+            px_cnt = int(mask.sum())
+            if px_cnt < 30:
+                continue
+
+            r = patch[:, :, 0]
+            g = patch[:, :, 1]
+            b = patch[:, :, 2]
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            med_y = float(np.median(y[mask]))
+            if key == "forehead" and cheek_a_medians and med_y < 42.0:
+                # Тёмная чёлка на лбу — пропускаем лоб, чтобы не портить статистику кожи
+                continue
+
+            total_skin_px += px_cnt
+            lum_vals.append(med_y)
+
+            # Оценка мелкого шума сенсора vs реальный рельеф пор/высыпаний (3–9 px)
+            b3 = _box_blur_2d(y, 3)
+            b9 = _box_blur_2d(y, 9)
+            hp_noise = y - b3
+            noise_mad = float(np.median(np.abs(hp_noise[mask]))) * 1.4826
+            noise_vals.append(noise_mad)
+
+            hp_relief = b3 - b9
+            relief_std = float(np.std(hp_relief[mask]))
+            # Компенсируем шум камеры и нормализуем на яркость
+            adj_relief = max(0.0, relief_std - noise_mad * 0.22)
+            roughness = (adj_relief / max(48.0, med_y)) * 100.0
+
+            # Хроматическая равномерность (компенсирует направленную тень через 15x15 фон)
+            denom = r + g + b + 1.0
+            a_ch = (r - g) / denom
+            b_ch = (0.5 * (r + g) - b) / denom
+            a_hp = a_ch - _box_blur_2d(a_ch, 15)
+            b_hp = b_ch - _box_blur_2d(b_ch, 15)
+
+            a_std = float(np.std(a_hp[mask]))
+            b_std = float(np.std(b_hp[mask]))
+            color_var = (a_std + 0.65 * b_std) * 100.0
+
+            # Локальные красные очаги (акне/постакне) и выраженные ямки рельефа
+            red_spots = a_hp[mask] > 0.022
+            dark_pits = hp_relief[mask] < -max(6.2, med_y * 0.052)
+            blemish_frac = float(np.mean(red_spots | dark_pits))
+
+            rough_vals.append(roughness)
+            blemish_vals.append(blemish_frac)
+            color_var_vals.append(color_var)
+
+            if key in ("cheek_l", "cheek_r"):
+                cheek_a_medians.append(float(np.median(a_ch[mask])))
+                skin_stats[key] = {
+                    "med_y": med_y,
+                    "cool": float(np.median((b - 0.5 * (r + g))[mask])),
+                }
+
+        if not rough_vals or total_skin_px < 120:
+            return None
+
+        avg_rough = float(np.median(rough_vals))
+        avg_blemish = float(np.mean(blemish_vals))
+        avg_cvar = float(np.median(color_var_vals))
+        avg_lum = float(np.mean(lum_vals))
+        avg_noise = float(np.median(noise_vals)) if noise_vals else 0.0
+        cheek_diff = abs(cheek_a_medians[0] - cheek_a_medians[1]) if len(cheek_a_medians) == 2 else 0.0
+
+        texture_score = 7.45 - max(0.0, avg_rough - 1.35) * 0.62 - avg_blemish * 36.0
+        blur_suspected = avg_rough < 0.72 and avg_noise < 0.85
+        if blur_suspected:
+            texture_score = min(texture_score, 6.4)
+        texture_score = round(max(1.8, min(7.6, texture_score)), 1)
+
+        tone_score = 7.50 - max(0.0, (avg_cvar + cheek_diff * 35.0) - 0.90) * 1.12 - avg_blemish * 16.0
+        tone_score = round(max(1.8, min(7.6, tone_score)), 1)
+
+        # Подглазничная зона: прямое сравнение с верхней щекой на той же стороне лица
+        dc_scores = []
+        dc_drops = []
+        for side in ("l", "r"):
+            ck = skin_stats.get(f"cheek_{side}")
+            if not ck:
+                continue
+            ue_patch, ue_m = _extract_poly_roi(img_np, lms_px, roi_specs[f"ue_{side}"])
+            if ue_patch is None:
+                continue
+            ue_skin = _filter_skin_mask(ue_patch, ue_m)
+            if int(ue_skin.sum()) < 18:
+                continue
+            ur, ug, ub = ue_patch[:, :, 0], ue_patch[:, :, 1], ue_patch[:, :, 2]
+            uy = 0.299 * ur + 0.587 * ug + 0.114 * ub
+            ue_med_y = float(np.median(uy[ue_skin]))
+            ue_cool = float(np.median((ub - 0.5 * (ur + ug))[ue_skin]))
+
+            rel_drop = (ck["med_y"] - ue_med_y) / max(35.0, ck["med_y"])
+            eff_drop = max(0.0, rel_drop - 0.055)
+            cool_shift = max(0.0, (ue_cool - ck["cool"]) / max(35.0, ck["med_y"]))
+            dc_idx = eff_drop * 17.5 + cool_shift * 20.0
+            sc = max(2.0, min(7.6, 7.25 - dc_idx * 1.42))
+            dc_scores.append(sc)
+            dc_drops.append(rel_drop)
+
+        undereye_score = round(float(np.mean(dc_scores)), 1) if dc_scores else None
+
+        # Расчёт уверенности CV-анализа (снижается в темноте, пересвете, на мелком лице и при повороте)
+        conf = 1.0
+        if total_skin_px < 900:
+            conf *= max(0.45, total_skin_px / 900.0)
+        if avg_lum < 55.0 or avg_lum > 228.0:
+            conf *= 0.55
+        elif avg_lum < 72.0 or avg_lum > 212.0:
+            conf *= 0.80
+        yaw_abs = abs(float((pose or {}).get("yaw", 0.0)))
+        if yaw_abs > 18.0:
+            conf *= 0.65
+        elif yaw_abs > 11.0:
+            conf *= 0.85
+        if avg_noise > 6.5:
+            conf *= 0.72
+        conf = round(max(0.25, min(0.98, conf)), 2)
+
+        notes = []
+        if avg_lum < 65.0:
+            notes.append("слабое освещение")
+        elif avg_lum > 215.0:
+            notes.append("пересвет")
+        if avg_noise > 6.0:
+            notes.append("заметен шум камеры (скомпенсирован)")
+        if blur_suspected:
+            notes.append("возможное сглаживание/блюр")
+        if not notes:
+            notes.append("хорошая читаемость кожи")
+
+        return {
+            "confidence": conf,
+            "texture_score": texture_score,
+            "tone_score": tone_score,
+            "undereye_score": undereye_score,
+            "blemish_pct": round(avg_blemish * 100.0, 1),
+            "roughness": round(avg_rough, 2),
+            "undereye_drop_pct": round(float(np.mean(dc_drops)) * 100.0, 1) if dc_drops else 0.0,
+            "lighting_note": ", ".join(notes),
+        }
+    except Exception as err:
+        log_error(f"_analyze_skin_cv error: {err}")
+        return None
+
+
+def _compute_precise_symmetry(rpts, bizygomatic, pose):
+    """Точная 18-парная 3D-выровненная симметрия с робастной осью, компенсацией
+    перспективы при небольшом повороте головы и разбивкой по зонам."""
+    # Робастная срединная ось по стабильным костным точкам центра и центрам глаз
+    mid_candidates = [
+        rpts[9][0],
+        rpts[168][0],
+        rpts[6][0],
+        rpts[2][0],
+        rpts[0][0],
+        rpts[152][0],
+        (rpts[133][0] + rpts[362][0]) * 0.5,
+        (rpts[33][0] + rpts[263][0]) * 0.5,
+    ]
+    mid_candidates.sort()
+    mid_x = sum(mid_candidates[2:6]) / 4.0
+
+    # 18 анатомических пар: (левая, правая, вес, зона, латеральная_ли)
+    sym_spec = [
+        (33, 263, 1.35, "eyes", False),
+        (133, 362, 1.35, "eyes", False),
+        (159, 386, 1.15, "eyes", False),
+        (145, 374, 1.05, "eyes", False),
+        (55, 285, 0.90, "brows", False),
+        (105, 334, 1.00, "brows", False),
+        (46, 276, 0.85, "brows", True),
+        (48, 278, 1.10, "midface", False),
+        (129, 358, 0.95, "midface", False),
+        (61, 291, 1.15, "midface", False),
+        (37, 267, 0.85, "midface", False),
+        (234, 454, 1.15, "contour", True),
+        (116, 345, 0.95, "contour", True),
+        (172, 397, 1.15, "contour", True),
+        (150, 379, 1.00, "contour", True),
+        (148, 377, 0.95, "contour", False),
+        (54, 284, 0.80, "contour", True),
+    ]
+    if len(rpts) >= 478:
+        sym_spec.append((468, 473, 1.30, "eyes", False))
+
+    # Компенсация перспективного сжатия дальней половины лица при повороте (yaw > 4°)
+    yaw_abs = abs(float((pose or {}).get("yaw", 0.0)))
+    lat_ratios = []
+    if yaw_abs > 4.0:
+        for li, ri, _, _, is_lat in sym_spec:
+            if not is_lat:
+                continue
+            dl = abs(mid_x - rpts[li][0])
+            dr = abs(rpts[ri][0] - mid_x)
+            if dl > bizygomatic * 0.15 and dr > bizygomatic * 0.15:
+                lat_ratios.append(dr / dl)
+    persp_ratio = 1.0
+    if len(lat_ratios) >= 3:
+        lat_ratios.sort()
+        med_r = lat_ratios[len(lat_ratios) // 2]
+        # Мягко компенсируем только часть перспективного перекоса, чтобы не прятать реальную асимметрию
+        blend = min(0.75, max(0.0, (yaw_abs - 4.0) / 14.0))
+        persp_ratio = max(0.84, min(1.19, 1.0 + (med_r - 1.0) * blend))
+
+    x_err_weight = max(0.65, 1.0 - max(0.0, yaw_abs - 12.0) * 0.020)
+
+    weighted_errs = []
+    zone_errs = {"eyes": [], "brows": [], "midface": [], "contour": []}
+
+    for li, ri, w_pair, zone, is_lat in sym_spec:
+        dl = abs(mid_x - rpts[li][0])
+        dr = abs(rpts[ri][0] - mid_x)
+        if is_lat and persp_ratio != 1.0:
+            dr = dr / persp_ratio
+        err_x = abs(dl - dr) / bizygomatic
+        err_y = abs(rpts[li][1] - rpts[ri][1]) / bizygomatic
+        err = math.hypot(err_x * x_err_weight, err_y * 1.12)
+        weighted_errs.append((err, w_pair))
+        zone_errs[zone].append(err)
+
+    # Усечённое взвешенное среднее: отбрасываем 2 крайних выброса (например, прикрытый волосами висок/угол)
+    weighted_errs.sort(key=lambda item: item[0])
+    trimmed = weighted_errs[:-2] if len(weighted_errs) > 8 else weighted_errs
+    w_tot = sum(w for _, w in trimmed)
+    mean_err = sum(e * w for e, w in trimmed) / max(1e-6, w_tot)
+
+    symmetry_pct = max(72.0, min(98.2, 100.0 - mean_err * 440.0))
+
+    zone_pcts = {}
+    for z_name, z_list in zone_errs.items():
+        if z_list:
+            z_mean = sum(z_list) / len(z_list)
+            zone_pcts[z_name] = round(max(70.0, min(98.5, 100.0 - z_mean * 430.0)), 1)
+
+    if symmetry_pct >= 94.5:
+        sym_status, sym_tone = "Идеал", "green"
+    elif symmetry_pct >= 89.5:
+        sym_status, sym_tone = "В норме", "blue"
+    elif symmetry_pct >= 84.0:
+        sym_status, sym_tone = "Умеренная", "amber"
+    else:
+        sym_status, sym_tone = "Асимметрия", "red"
+
+    return round(symmetry_pct, 1), sym_status, sym_tone, zone_pcts
+
+
 def analyze_face_geometry(image_bytes, gender="m"):
     if np is None or mp is None:
         return None
@@ -2598,30 +3429,10 @@ def analyze_face_geometry(image_bytes, gender="m"):
     }
     metrics = evaluate_mediapipe_metrics(raw_values, gender=gender)
 
-    sym_pairs = [
-        (33, 263), (133, 362), (159, 386), (105, 334), (48, 278),
-        (61, 291), (234, 454), (172, 397), (150, 379), (54, 284),
-    ]
-    mid_x = sum(rpts[idx][0] for idx in (10, 168, 1, 2, 0, 152)) / 6.0
-
-    yaw_abs = abs(pose["yaw"])
-    x_err_weight = max(0.55, 1.0 - max(0.0, yaw_abs - 10.0) * 0.025)
-
-    errs = []
-    for li, ri in sym_pairs:
-        err_x = abs(abs(mid_x - rpts[li][0]) - abs(rpts[ri][0] - mid_x)) / bizygomatic
-        err_y = abs(rpts[li][1] - rpts[ri][1]) / bizygomatic
-        errs.append(math.hypot(err_x * x_err_weight, err_y))
-
-    symmetry_pct = max(70.0, min(97.5, 100.0 - (sum(errs) / len(errs)) * 460.0))
-    if symmetry_pct >= 95.0:
-        sym_status, sym_tone = "Идеал", "green"
-    elif symmetry_pct >= 89.0:
-        sym_status, sym_tone = "В норме", "blue"
-    elif symmetry_pct >= 83.0:
-        sym_status, sym_tone = "Умеренная", "amber"
-    else:
-        sym_status, sym_tone = "Асимметрия", "red"
+    symmetry_pct, sym_status, sym_tone, sym_zones = _compute_precise_symmetry(
+        rpts, bizygomatic, pose
+    )
+    skin_cv = _analyze_skin_cv(img_np, lms_norm, pose)
 
     forehead_w = abs(rpts[284][0] - rpts[54][0])
     jaw_w = abs(rpts[397][0] - rpts[172][0])
@@ -2646,9 +3457,11 @@ def analyze_face_geometry(image_bytes, gender="m"):
         "points_count": len(lms_norm),
         "metrics": metrics,
         "prop_score": prop_score,
-        "symmetry_pct": round(symmetry_pct, 1),
+        "symmetry_pct": symmetry_pct,
         "symmetry_status": sym_status,
         "symmetry_tone": sym_tone,
+        "symmetry_zones": sym_zones,
+        "skin_cv": skin_cv,
         "face_shape": face_shape,
         "jaw_to_cheek": jaw_to_cheek,
         "upper_to_mid": upper_to_mid,
@@ -2720,24 +3533,24 @@ def extract_visual_geometry(text, gender="m"):
         "landmarks_norm": None,
     }
 
-
-def format_geometry_for_prompt(geom):
-    if not geom:
-        return ""
-    pts_cnt = geom.get("points_count") or 500
-    lines = [
-        f"ОБЪЕКТИВНЫЕ ЗАМЕРЫ ПО {pts_cnt} ТОЧКАМ С ПОЛНЫМ ОХВАТОМ ЛИЦА И 3D-ВЫРАВНИВАНИЕМ (MediaPipe):",
-    ]
-    for m in geom["metrics"]:
-        lines.append(f"- {m['name']} ({m['norm']}): {m['display']} [{m['status']}]")
-    if geom.get("jaw_to_cheek"):
-        lines.append(f"- Отношение ширины челюсти к скулам (бигониальный индекс): {geom['jaw_to_cheek']:.3f}")
-    if geom.get("upper_to_mid"):
-        lines.append(f"- Верхняя треть (лоб) к средней трети: {geom['upper_to_mid']:.3f}")
-    lines.append(f"- Выровненная симметрия по всему лицу: {geom['symmetry_pct']:.1f}%")
+    lines.append(f"- Выровненная 18-парная 3D-симметрия по всему лицу: {geom['symmetry_pct']:.1f}% [{geom.get('symmetry_status', '')}]")
+    sz = geom.get("symmetry_zones") or {}
+    if sz:
+        lines.append(
+            f"  (глаза: {sz.get('eyes', 0):.0f}%, брови: {sz.get('brows', 0):.0f}%, "
+            f"нос/рот: {sz.get('midface', 0):.0f}%, контур скул и челюсти: {sz.get('contour', 0):.0f}%)"
+        )
     lines.append(f"- Форма лица: {geom['face_shape']}")
     if geom.get("prop_score") is not None:
         lines.append(f"- Объективный индекс 2D-пропорций по {pts_cnt} точкам: {geom['prop_score']:.1f}/8")
+    scv = geom.get("skin_cv")
+    if scv:
+        ue_str = f"{scv['undereye_score']:.1f}/8 (перепад яркости {scv['undereye_drop_pct']:+.1f}%)" if scv.get("undereye_score") is not None else "визуально"
+        lines.append(
+            f"- Объективный CV-анализ кожи (уверенность {int(scv['confidence'] * 100)}%, {scv['lighting_note']}): "
+            f"текстура ~{scv['texture_score']:.1f}/8 (очаги/неровности {scv['blemish_pct']:.1f}%), "
+            f"тон ~{scv['tone_score']:.1f}/8, тёмные круги ~{ue_str}"
+        )
     if geom.get("pose"):
         p = geom["pose"]
         lines.append(
@@ -3425,69 +4238,85 @@ def render_profile_report_card(image_bytes, profile_data, bot_username=None, gen
     with io.BytesIO() as out_buf:
         canvas.convert("RGB").save(out_buf, format="JPEG", quality=92, subsampling=0)
         return out_buf.getvalue()
-def _extract_param_score(text, patterns):
-    for pattern in patterns:
-        m = re.search(
-            rf"(?im)^[\s•\-]*(?:\d+[.)]\s*)?{pattern}[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*/\s*8",
-            text,
+def get_pro_remaining_today(user_id, pro_tier):
+    limit = get_user_pro_daily_limit(user_id, pro_tier)
+    if limit <= 0:
+        return 0
+    today = get_today_str()
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT COALESCE(daily_used, 0), COALESCE(daily_reset_date, '') FROM users WHERE user_id = ?",
+            (user_id,),
         )
-        if m:
-            try:
-                return max(1.0, min(8.0, float(m.group(1).replace(",", "."))))
-            except ValueError:
-                continue
-    return None
+        row = c.fetchone()
+    if not row:
+        return limit
+    used_today = int(row[0]) if row[1] == today else 0
+    return max(0, limit - used_today)
 
 
-def extract_all_param_scores(text, gender="m"):
-    cfg = get_gender_config(gender)
-    result = {}
-    for label, patterns in cfg["param_rules"]:
-        value = _extract_param_score(text, patterns)
-        if value is not None:
-            result[label] = round(value, 1)
-    return result if len(result) >= cfg["min_params_valid"] else None
+def set_user_adult(user_id):
+    ensure_user(user_id)
+    with db_conn() as conn:
+        conn.cursor().execute("UPDATE users SET is_adult = 1 WHERE user_id = ?", (user_id,))
 
 
-def extract_final_score(text):
-    for pattern in (
-        r"Итоговая оценка[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*/\s*8",
-        r"Оценка профиля[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*/\s*8",
-        r"Общий потенциал[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*/\s*8",
-    ):
-        m = re.search(pattern, text, flags=re.IGNORECASE)
-        if m:
-            try:
-                return max(1.0, min(8.0, float(m.group(1).replace(",", "."))))
-            except ValueError:
-                continue
-    return None
-
-
-def extract_verdict(text):
-    if not text:
+def format_geometry_for_prompt(geom):
+    if not geom or geom.get("source") != "mediapipe":
         return ""
-    m = re.search(r"(?im)^Вердикт[:\s]+(.+)$", text)
-    if not m:
-        return ""
-    verdict = re.sub(r"\s+", " ", m.group(1)).strip().strip("«»\"'[]")
-    return verdict[:170]
+    pts_cnt = geom.get("points_count", 500)
+    lines = [
+        f"ТОЧНЫЕ ГЕОМЕТРИЧЕСКИЕ ЗАМЕРЫ (MediaPipe {pts_cnt} точек, 3D-выравнивание с охватом лба и челюсти):"
+    ]
+    for m in geom.get("metrics") or []:
+        lines.append(f"- {m['name']}: {m['display']} ({m['norm']}) -> [{m['status']}]")
+    if geom.get("upper_to_mid") is not None:
+        lines.append(f"- Верхняя треть (лоб) к средней трети: {geom['upper_to_mid']:.3f} (норма 0.90–1.10)")
+    if geom.get("jaw_to_cheek") is not None:
+        lines.append(f"- Бигониальный индекс (челюсть к скулам): {geom['jaw_to_cheek']:.3f}")
+    lines.append(
+        f"- Выровненная 18-парная 3D-симметрия по всему лицу: "
+        f"{geom['symmetry_pct']:.1f}% [{geom.get('symmetry_status', '')}]"
+    )
+    sz = geom.get("symmetry_zones") or {}
+    if sz:
+        lines.append(
+            f"  (глаза: {sz.get('eyes', 0):.0f}%, брови: {sz.get('brows', 0):.0f}%, "
+            f"нос/рот: {sz.get('midface', 0):.0f}%, контур скул и челюсти: {sz.get('contour', 0):.0f}%)"
+        )
+    lines.append(f"- Форма лица: {geom.get('face_shape', '')}")
+    if geom.get("prop_score") is not None:
+        lines.append(f"- Объективный индекс 2D-пропорций по {pts_cnt} точкам: {geom['prop_score']:.1f}/8")
+    scv = geom.get("skin_cv")
+    if scv:
+        ue_str = (
+            f"{scv['undereye_score']:.1f}/8 (перепад яркости {scv['undereye_drop_pct']:+.1f}%)"
+            if scv.get("undereye_score") is not None
+            else "визуально"
+        )
+        lines.append(
+            f"- Объективный CV-анализ кожи (уверенность {int(scv['confidence'] * 100)}%, {scv['lighting_note']}): "
+            f"текстура ~{scv['texture_score']:.1f}/8 (очаги/неровности {scv['blemish_pct']:.1f}%), "
+            f"тон ~{scv['tone_score']:.1f}/8, тёмные круги ~{ue_str}"
+        )
+    if geom.get("pose"):
+        p = geom["pose"]
+        lines.append(
+            f"- Поворот головы на фото (скомпенсирован в замерах): "
+            f"yaw {p['yaw']:+.1f}°, pitch {p['pitch']:+.1f}°, roll {p['roll']:+.1f}°"
+        )
+    lines.append(
+        "ВАЖНОЕ ПРАВИЛО ОЦЕНКИ (В ОБЕ СТОРОНЫ): "
+        "1) НЕ завышай обычные лица: ровные 2D-цифры и чистая кожа БЕЗ реального 3D-рельефа скул, глубокой посадки глаз и чёткой челюсти — это 3.6–4.9, не 5.5+. "
+        "2) НЕ занижай сильную анатомию: если на фото реально выраженная 3D-костная структура (высокие острые скулы, глубокие hunter/модельные глаза, чёткий угол челюсти, сильная гармония), "
+        "ЧЕСТНО ставь 6.3–7.8, опираясь на анатомию и замеры 500 точек."
+    )
+    return "\n".join(lines)
 
 
-def normalize_adult_scores(scores_text, gender="m", geom=None):
-    g = normalize_gender(gender)
-    cfg = get_gender_config(g)
-    verdict = extract_verdict(scores_text)
-    raw_params = extract_all_param_scores(scores_text, gender=g)
-    if raw_params:
-        params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
-
-        # Выравниваем «Растительность» по «Гармонии» на чисто выбритом/ухоженном лице
-        # (занижение оставляем только если ИИ явно отметил неухоженную/клочковатую бороду <= 4.0)
-        if g == "m" and "Растительность" in params and "Гармония" in params:
-            if float(raw_params.get("Растительность", 5.0)) > 4.0:
-                params["Растительность"] = params["Гармония"]
-
+def _extract_param_score(text, patterns):
+# ... existing code ...
         # Привязываем «Пропорции» к реальному 500-точечному замеру на чистом анфасе (без сильного поворота)
         if geom and geom.get("source") == "mediapipe" and geom.get("prop_score") is not None:
             pose = geom.get("pose") or {}
@@ -3499,611 +4328,31 @@ def normalize_adult_scores(scores_text, gender="m", geom=None):
                         1,
                     )
 
+        # Объективная CV-коррекция оценок кожи (защита от ложных штрафов за освещение/шум камеры)
+        skin_cv = (geom or {}).get("skin_cv")
+        if skin_cv and float(skin_cv.get("confidence", 0.0)) >= 0.40:
+            conf = float(skin_cv["confidence"])
+            w_tex = min(0.32, 0.34 * conf)
+            w_tone = min(0.30, 0.32 * conf)
+            w_ue = min(0.28, 0.30 * conf)
+            if "Текстура кожи" in params and skin_cv.get("texture_score") is not None:
+                params["Текстура кожи"] = round(
+                    max(1.0, min(8.0, params["Текстура кожи"] * (1.0 - w_tex) + float(skin_cv["texture_score"]) * w_tex)),
+                    1,
+                )
+            if "Тон кожи" in params and skin_cv.get("tone_score") is not None:
+                params["Тон кожи"] = round(
+                    max(1.0, min(8.0, params["Тон кожи"] * (1.0 - w_tone) + float(skin_cv["tone_score"]) * w_tone)),
+                    1,
+                )
+            if "Тёмные круги" in params and skin_cv.get("undereye_score") is not None:
+                params["Тёмные круги"] = round(
+                    max(1.0, min(8.0, params["Тёмные круги"] * (1.0 - w_ue) + float(skin_cv["undereye_score"]) * w_ue)),
+                    1,
+                )
+
         ordered = [(label, params[label]) for label, _ in cfg["param_rules"] if label in params]
-        weights = cfg["param_weights"]
-        weighted_sum = sum(val * weights.get(label, 0.05) for label, val in ordered)
-        total_weight = sum(weights.get(label, 0.05) for label, _ in ordered)
-        final_score = round(weighted_sum / total_weight, 1) if total_weight > 0 else 3.8
-
-        # Двусторонний баланс по костной базе (глаза, скулы, подбородок, пропорции):
-        # 1) Не даём коже/причёске раздуть слабую или обычную костную базу до модельного тира.
-        # 2) Не даём второстепенным мелочам просадить реально элитную 3D-анатомию (6.3+).
-        core_vals = [params[k] for k in cfg["core_bone_keys"] if k in params]
-        if core_vals:
-            core_avg = sum(core_vals) / len(core_vals)
-            final_score = min(final_score, round(core_avg + 0.35, 1))
-            weak_core_44 = sum(1 for v in core_vals if v <= 4.4)
-            weak_core_47 = sum(1 for v in core_vals if v <= 4.7)
-            if core_avg < 5.15:
-                final_score = min(final_score, 5.3)
-            if weak_core_44 >= 2:
-                final_score = min(final_score, 4.7)
-            elif weak_core_47 >= 2:
-                final_score = min(final_score, 5.0)
-
-            harmony_val = params.get("Гармония", core_avg)
-            if core_avg >= 6.3 and harmony_val >= 6.3:
-                elite_floor = round((core_avg * 0.65 + harmony_val * 0.35) - 0.15, 1)
-                final_score = max(final_score, elite_floor)
-
-        harmony_val = params.get("Гармония")
-        if harmony_val is not None:
-            final_score = min(final_score, round(harmony_val + 0.4, 1))
-
-        final_score = max(1.0, min(8.0, round(final_score, 1)))
-        category = category_by_score(final_score, gender=g)
-
-        lines = [f"{label} {val:.1f}/8" for label, val in ordered]
-        lines.append(f"Итоговая оценка: {final_score:.1f}/8")
-        lines.append(f"Категория: {category}")
-        if verdict:
-            lines.append(f"Вердикт: {verdict}")
-        return "\n".join(lines), params, final_score, category
-
-    score = extract_final_score(scores_text)
-    if score is None:
-        return None, None, None, None
-
-    score = max(1.0, min(8.0, calibrate_single_score(score)))
-    category = category_by_score(score, gender=g)
-    text = scores_text.strip()
-    if re.search(r"(?im)^Итоговая оценка[:\s]", text):
-        text = re.sub(r"(?im)^Итоговая оценка.*$", f"Итоговая оценка: {score:.1f}/8", text)
-    else:
-        text += f"\nИтоговая оценка: {score:.1f}/8"
-    if re.search(r"(?im)^Категория[:\s]", text):
-        text = re.sub(r"(?im)^Категория.*$", f"Категория: {category}", text)
-    else:
-        text += f"\nКатегория: {category}"
-    return text[:3000], {}, score, category
-
-
-def split_model_response(raw_response):
-    if "===SPLIT===" in raw_response:
-        parts = raw_response.split("===SPLIT===", 1)
-        return parts[0].strip(), parts[1].strip()
-    m = re.search(r"(?im)^(?:ЧАСТЬ\s*2[:\s]*|Глаза,\s*брови\s*и\s*т[её]мн)", raw_response)
-    if m:
-        idx = m.start()
-        full_part = re.sub(r"(?im)^ЧАСТЬ\s*2[:\s]*\n?", "", raw_response[idx:].strip()).strip()
-        return raw_response[:idx].strip(), full_part
-    return raw_response.strip(), ""
-
-
-def parse_profile_response(raw_response, gender="m"):
-    if not raw_response or re.search(r"\bNOT_PROFILE\b", raw_response, flags=re.IGNORECASE):
-        return None, ""
-
-    g = normalize_gender(gender)
-    cfg = get_gender_config(g)
-    part1, part2 = split_model_response(raw_response)
-    params = []
-    w_sum, w_total = 0.0, 0.0
-
-    for label, pat, weight in cfg["profile_param_rules"]:
-        m = re.search(rf"(?im){pat}[^0-9\n]*?(\d+(?:[.,]\d+)?)(?:\s*/\s*8)?", part1)
-        if not m:
-            log_error(f"Profile parse failed ({g}): не найден параметр '{label}'")
-            return None, ""
-        try:
-            raw_val = float(m.group(1).replace(",", "."))
-            val = calibrate_single_score(raw_val)
-        except ValueError:
-            return None, ""
-        status, tone = _profile_param_status(val)
-        params.append({"name": label, "score": val, "status": status, "tone": tone})
-        w_sum += val * weight
-        w_total += weight
-
-    overall_score = max(1.0, min(8.0, round(w_sum / w_total, 1)))
-    category = category_by_score(overall_score, gender=g)
-    verdict = extract_verdict(part1)
-
-    lines = [f"{p['name']}: {p['score']:.1f}/8 ({p['status']})" for p in params]
-    lines.append(f"Оценка профиля: {overall_score:.1f}/8")
-    lines.append(f"Категория: {category}")
-    if verdict:
-        lines.append(f"Вердикт: {verdict}")
-
-    profile_data = {
-        "overall_score": overall_score,
-        "category": category,
-        "verdict": verdict,
-        "params": params,
-        "summary_text": "\n".join(lines),
-    }
-    return profile_data, part2
-
-
-class GeminiAPIError(Exception):
-    def __init__(self, message, code=None):
-        super().__init__(message)
-        self.code = code
-
-
-_http_local = threading.local()
-_key_lock = threading.Lock()
-_key_blocked_until = {}
-_pair_blocked_until = {}
-_model_blocked_until = {}
-_key_rr = itertools.count()
-_alert_last_sent = {}
-
-KEY_COOLDOWN_QUOTA = 60
-KEY_COOLDOWN_BAD = 3600
-MODEL_COOLDOWN_404 = 3600
-ALERT_COOLDOWN = 600
-PIPELINE_DEADLINE = 120
-
-
-def _get_http_session():
-    sess = getattr(_http_local, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        _http_local.session = sess
-    return sess
-
-
-def clean_model_text(text):
-    text = text.replace("\r\n", "\n")
-    text = re.sub(r"\*\*|__|`", "", text)
-    text = re.sub(r"(?m)^[ \t]*#{1,6}[ \t]*", "", text)
-    text = re.sub(r"(?m)^([ \t]*)[*\-][ \t]+", r"\1• ", text)
-    return text.strip()
-
-
-def notify_admins_once(alert_key, text):
-    now = time.time()
-    with _key_lock:
-        if now - _alert_last_sent.get(alert_key, 0) < ALERT_COOLDOWN:
-            return
-        _alert_last_sent[alert_key] = now
-
-    for admin_id in ADMIN_IDS:
-        try:
-            bot.send_message(admin_id, text)
-        except Exception as e:
-            log_error(f"Не удалось уведомить админа {admin_id}: {e}")
-
-
-def call_gemini_api(api_key, model_name, image_bytes, prompt):
-    url = f"{GEMINI_BASE_URL}/v1beta/models/{model_name}:generateContent"
-    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key.strip()}
-    parts = [{"text": prompt}]
-    if image_bytes is not None:
-        parts.append(
-            {
-                "inline_data": {
-                    "mime_type": "image/jpeg",
-                    "data": base64.b64encode(image_bytes).decode("utf-8"),
-                }
-            }
-        )
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.0 if image_bytes is not None else 0.35,
-        },
-        "safetySettings": [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_ONLY_HIGH"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_ONLY_HIGH"},
-        ],
-    }
-
-    try:
-        response = _get_http_session().post(url, json=payload, headers=headers, timeout=(8, 45))
-    except requests.exceptions.RequestException as req_err:
-        raise GeminiAPIError(f"Сетевая ошибка: {type(req_err).__name__}", 503)
-
-    code = response.status_code
-    if code == 200:
-        try:
-            resp_parts = response.json()["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in resp_parts if not p.get("thought"))
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            raise GeminiAPIError("Пустой ответ от модели или блокировка.", None)
-        if not text.strip():
-            raise GeminiAPIError("Модель вернула пустой текст.", None)
-        return text
-
-    if code == 429:
-        raise GeminiAPIError("HTTP 429: исчерпан лимит модели.", 429)
-    if code in (401, 403):
-        raise GeminiAPIError(f"HTTP {code}: ключ недействителен.", code)
-    if code == 404:
-        raise GeminiAPIError(f"HTTP 404: модель {model_name} не найдена.", 404)
-    if code == 400 and ("API_KEY_INVALID" in response.text or "API key not valid" in response.text):
-        raise GeminiAPIError("HTTP 400: ключ недействителен.", 401)
-    if code in (500, 502, 503, 504):
-        raise GeminiAPIError(f"HTTP {code}: сервер перегружен.", 503)
-    raise GeminiAPIError(f"HTTP {code}: {response.text[:300]}", code)
-
-
-def run_gemini_pipeline(processed_bytes, prompt):
-    errors = []
-    skipped_by_429 = False
-    skipped_by_404 = False
-    skipped_by_bad_key = False
-    deadline = time.time() + PIPELINE_DEADLINE
-    num_keys = len(API_KEYS)
-    start_idx = next(_key_rr) % num_keys
-    models = get_active_models()
-
-    for model_name in models:
-        now = time.time()
-        if now >= deadline:
-            errors.append((504, "Превышено общее время ожидания."))
-            break
-        with _key_lock:
-            if _model_blocked_until.get(model_name, 0) > now:
-                skipped_by_404 = True
-                continue
-
-        for offset in range(num_keys):
-            now = time.time()
-            if now >= deadline:
-                errors.append((504, "Превышено общее время ожидания."))
-                return None, errors
-
-            idx = (start_idx + offset) % num_keys
-            with _key_lock:
-                if _key_blocked_until.get(idx, 0) > now:
-                    skipped_by_bad_key = True
-                    continue
-                if _pair_blocked_until.get((idx, model_name), 0) > now:
-                    skipped_by_429 = True
-                    continue
-
-            try:
-                raw_text = call_gemini_api(API_KEYS[idx], model_name, processed_bytes, prompt)
-                return clean_model_text(raw_text), errors
-            except GeminiAPIError as err:
-                log_error(f"Ключ #{idx + 1} ({model_name}): {err}")
-                errors.append((err.code, str(err)))
-                if err.code == 400:
-                    return None, errors
-                with _key_lock:
-                    if err.code == 429:
-                        _pair_blocked_until[(idx, model_name)] = time.time() + KEY_COOLDOWN_QUOTA
-                    elif err.code in (401, 403):
-                        _key_blocked_until[idx] = time.time() + KEY_COOLDOWN_BAD
-                        notify_admins_once(f"bad_key_{idx}", f"⚠️ Gemini API ключ #{idx + 1} вернул {err.code} и отключён.")
-                    elif err.code == 404:
-                        _model_blocked_until[model_name] = time.time() + MODEL_COOLDOWN_404
-                        notify_admins_once(
-                            f"model_404_{model_name}",
-                            f"⚠️ Модель {model_name} вернула HTTP 404. Поменяй модель командой: . модель",
-                        )
-                        break
-            except Exception as exc:
-                log_error(f"Ошибка ключа #{idx + 1} ({model_name}): {exc}")
-                errors.append((None, str(exc)))
-
-    if not errors:
-        if skipped_by_429:
-            errors.append((429, "Все ключи временно находятся в паузе лимита 429."))
-        elif skipped_by_404:
-            errors.append((404, "Все активные модели временно отключены (404)."))
-        elif skipped_by_bad_key:
-            errors.append((401, "Все ключи временно отключены (401/403)."))
-
-    if errors and all(code == 429 for code, _ in errors):
-        notify_admins_once("all_keys_429", "⚠️ Все активные ключи Gemini упёрлись в лимит 429.")
-    return None, errors
-
-
-def run_gemini_text_pipeline(prompt):
-    return run_gemini_pipeline(None, prompt)
-
-
-def format_api_failure(api_errors):
-    codes = {code for code, _ in (api_errors or [])}
-    if 429 in codes:
-        return "⏳ <b>Серверы анализа временно перегружены.</b>\nСкан возвращён на баланс — попробуй через 1 минуту."
-    if 401 in codes or 403 in codes or 404 in codes:
-        return "⚠️ <b>Временная ошибка подключения к нейросети.</b>\nСкан возвращён на баланс, администратор уведомлён."
-    return "⏳ <b>Не удалось получить ответ от сервера анализа.</b>\nСкан возвращён на баланс — попробуй ещё раз."
-
-
-def send_db_backup_to_chat(chat_id, caption_prefix="💾 Бэкап базы данных"):
-    backup_path = None
-    try:
-        backup_path, users_cnt, size_bytes = create_db_backup_file()
-        size_kb = size_bytes / 1024.0
-        size_str = f"{size_kb / 1024.0:.2f} МБ" if size_kb >= 1024.0 else f"{size_kb:.1f} КБ"
-        caption = (
-            f"<b>{html.escape(caption_prefix)}</b>\n"
-            f"Пользователей: <b>{users_cnt}</b> | Размер: <b>{size_str}</b>\n"
-            f"Путь БД: <code>{html.escape(DB_PATH)}</code>"
-        )
-        with open(backup_path, "rb") as f:
-            bot.send_document(chat_id, f, caption=caption, parse_mode="HTML")
-        return True, users_cnt
-    except Exception as err:
-        log_error(f"Ошибка отправки бэкапа БД: {err}")
-        return False, 0
-    finally:
-        if backup_path and os.path.isfile(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
-
-
-def _auto_backup_loop():
-    while True:
-        time.sleep(AUTO_BACKUP_INTERVAL)
-        if not ADMIN_IDS:
-            continue
-        try:
-            send_db_backup_to_chat(ADMIN_IDS[0], caption_prefix="🕒 Автобэкап БД (ежедневный)")
-        except Exception as err:
-            log_error(f"Сбой автобэкапа БД: {err}")
-
-
-def start_auto_backup_worker():
-    threading.Thread(target=_auto_backup_loop, name="db-auto-backup", daemon=True).start()
-
-
-def _notify_referral_credited(user_id):
-    """Засчитывает реферала после первого выполненного скана и уведомляет пригласившего."""
-    try:
-        rewarded_referrer, milestone_msg = credit_referral_on_first_scan(user_id)
-        if not rewarded_referrer:
-            return
-        if REFERRAL_BONUS > 0:
-            ref_notice = (
-                f"🎉 Приглашённый друг сделал свой первый скан!\n"
-                f"Начислен бонус: <b>+{REFERRAL_BONUS} бесплатный скан</b>."
-            )
-        else:
-            _, _, ref_cnt, _, _, _, _, _ = get_user_profile_stats(rewarded_referrer)
-            first_req, first_days = REF_MILESTONES[0]
-            ref_notice = (
-                f"🎉 Приглашённый друг сделал свой первый скан — реферал засчитан!\n"
-                f"Засчитано друзей: <b>{ref_cnt}</b> (PRO на {first_days} дн. за {first_req} друзей — см. /ref)."
-            )
-        if milestone_msg:
-            ref_notice += f"\n\n{milestone_msg}"
-        bot.send_message(rewarded_referrer, ref_notice, parse_mode="HTML")
-    except Exception as e:
-        log_error(f"Не удалось уведомить реферера после 1-го скана {user_id}: {e}")
-
-
-def _handle_admin_restore_upload(message):
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    cancel_markup = InlineKeyboardMarkup()
-    cancel_markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
-
-    if message.content_type != "document" or not getattr(message, "document", None):
-        bot.reply_to(
-            message,
-            "⚠️ В режиме восстановления отправь именно <b>файл базы данных (.db)</b> как документ.",
-            parse_mode="HTML",
-            reply_markup=cancel_markup,
-        )
-        return
-
-    doc = message.document
-    if (doc.file_size or 0) > MAX_DB_RESTORE_SIZE:
-        bot.reply_to(
-            message,
-            "⚠️ Файл слишком большой (максимум 50 МБ).",
-            reply_markup=cancel_markup,
-        )
-        return
-
-    status_msg = send_status_safe(message, "🔄 Проверяю и восстанавливаю базу данных...")
-    tmp_path = None
-    try:
-        file_info = bot.get_file(doc.file_id)
-        if (file_info.file_size or 0) > MAX_DB_RESTORE_SIZE:
-            delete_status_safe(chat_id, status_msg)
-            bot.reply_to(message, "⚠️ Файл слишком большой (максимум 50 МБ).", reply_markup=cancel_markup)
-            return
-
-        raw_bytes = bot.download_file(file_info.file_path)
-        tmp_path = os.path.join(tempfile.gettempdir(), f"adonis_restore_{int(time.time())}.db")
-        with open(tmp_path, "wb") as f:
-            f.write(raw_bytes)
-
-        ok, users_cnt, scans_sum, err_msg = restore_db_from_file(tmp_path)
-        delete_status_safe(chat_id, status_msg)
-
-        if not ok:
-            bot.reply_to(
-                message,
-                f"❌ <b>Восстановление отклонено:</b> {html.escape(err_msg)}\n"
-                "Отправь корректный файл <code>.db</code> или нажми «Отмена».",
-                parse_mode="HTML",
-                reply_markup=cancel_markup,
-            )
-            return
-
-        clear_awaiting_restore(user_id)
-        bot.reply_to(
-            message,
-            f"✅ <b>База данных успешно восстановлена!</b>\n\n"
-            f"<blockquote>Пользователей: <b>{users_cnt}</b>\n"
-            f"Всего сканов в истории: <b>{scans_sum}</b>\n"
-            f"Активный путь: <code>{html.escape(DB_PATH)}</code></blockquote>\n\n"
-            "Миграции новых колонок применены автоматически — бот готов к работе.",
-            parse_mode="HTML",
-        )
-    except Exception as err:
-        delete_status_safe(chat_id, status_msg)
-        log_error(f"Ошибка восстановления БД: {err}")
-        bot.reply_to(
-            message,
-            f"❌ Техническая ошибка при восстановлении: {html.escape(str(err))}",
-            parse_mode="HTML",
-            reply_markup=cancel_markup,
-        )
-    finally:
-        if tmp_path and os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
-_media_group_lock = threading.Lock()
-_seen_media_groups = {}
-
-
-def _is_duplicate_media_group(user_id, media_group_id):
-    if not media_group_id:
-        return False
-    now = time.time()
-    key = (user_id, str(media_group_id))
-    with _media_group_lock:
-        if len(_seen_media_groups) > 500:
-            cutoff = now - 60.0
-            stale = [k for k, ts in _seen_media_groups.items() if ts < cutoff]
-            for k in stale:
-                del _seen_media_groups[k]
-        if key in _seen_media_groups and (now - _seen_media_groups[key]) < 30.0:
-            return True
-        _seen_media_groups[key] = now
-        return False
-
-
-def send_status_safe(message, text):
-    try:
-        return bot.reply_to(message, text)
-    except Exception:
-        try:
-            return bot.send_message(message.chat.id, text)
-        except Exception as e:
-            log_error(f"Не удалось отправить статус: {e}")
-            return None
-
-
-def delete_status_safe(chat_id, status_msg):
-    if not status_msg:
-        return
-    try:
-        bot.delete_message(chat_id, status_msg.message_id)
-    except Exception:
-        pass
-
-
-def safe_answer(call_id, text=None, show_alert=False):
-    try:
-        bot.answer_callback_query(call_id, text, show_alert=show_alert)
-    except Exception as e:
-        log_error(f"answer_callback_query: {e}")
-
-
-def edit_or_send(chat_id, text, reply_markup=None, message_id=None, parse_mode="HTML"):
-    if message_id:
-        try:
-            bot.edit_message_text(
-                text,
-                chat_id=chat_id,
-                message_id=message_id,
-                parse_mode=parse_mode,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
-            return
-        except Exception as e:
-            if "message is not modified" in str(e).lower():
-                return
-    bot.send_message(
-        chat_id,
-        text,
-        parse_mode=parse_mode,
-        reply_markup=reply_markup,
-        disable_web_page_preview=True,
-    )
-
-
-def send_long_html(chat_id, title, text, limit=3500):
-    chunks, current = [], ""
-    for line in text.split("\n"):
-        while len(line) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(line[:limit])
-            line = line[limit:]
-        if current and len(current) + len(line) + 1 > limit:
-            chunks.append(current)
-            current = line
-        else:
-            current = f"{current}\n{line}" if current else line
-    if current:
-        chunks.append(current)
-
-    for i, chunk in enumerate(chunks):
-        header = f"<b>{html.escape(title)}</b>\n\n" if i == 0 else ""
-        try:
-            bot.send_message(chat_id, header + html.escape(chunk), parse_mode="HTML")
-        except Exception:
-            plain = f"{title}\n\n{chunk}" if i == 0 else chunk
-            bot.send_message(chat_id, plain, parse_mode=None)
-
-
-def is_image_document(message):
-    doc = getattr(message, "document", None)
-    if not doc:
-        return False
-    mime = (doc.mime_type or "").lower()
-    fname = (doc.file_name or "").lower()
-    return mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
-
-
-def get_message_media_file_id(message):
-    if getattr(message, "photo", None):
-        return message.photo[-1].file_id
-    if getattr(message, "document", None):
-        return message.document.file_id
-    return ""
-
-
-def download_and_process_file_id(file_id, known_size=0):
-    if not file_id:
-        raise ValueError("Файл изображения не найден.")
-    if (known_size or 0) > MAX_IMAGE_FILE_SIZE:
-        raise ValueError("Файл слишком большой (максимум 15 МБ).")
-
-    file_info = bot.get_file(file_id)
-    if (file_info.file_size or 0) > MAX_IMAGE_FILE_SIZE:
-        raise ValueError("Файл слишком большой (максимум 15 МБ).")
-
-    raw_bytes = bot.download_file(file_info.file_path)
-    try:
-        with io.BytesIO(raw_bytes) as in_buf, Image.open(in_buf) as img:
-            img = ImageOps.exif_transpose(img)
-            if img.width < 64 or img.height < 64:
-                raise ValueError("Изображение слишком маленькое. Пришли чёткое фото лица.")
-            rgb = img.convert("RGB")
-            rgb.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-            with io.BytesIO() as out_buf:
-                rgb.save(out_buf, format="JPEG", quality=90, optimize=True)
-                return out_buf.getvalue()
-    except ValueError:
-        raise
-    except Image.DecompressionBombError:
-        raise ValueError("Изображение имеет слишком высокое разрешение.")
-    except Exception:
-        raise ValueError("Не удалось прочитать изображение. Пришли обычный JPG или PNG.")
-
-
-def download_and_process_photo(message):
-    if message.photo:
-        file_obj = message.photo[-1]
-    elif message.document:
-        file_obj = message.document
-    else:
-        raise ValueError("Пришли фото лица.")
-    return download_and_process_file_id(file_obj.file_id, getattr(file_obj, "file_size", 0) or 0)
-
-
+# ... existing code ...
 def setup_bot_commands():
     default_commands = [
         BotCommand("start", "Главное меню"),
@@ -4112,8 +4361,14 @@ def setup_bot_commands():
         BotCommand("scale", "Шкала PSL 1.0–8.0"),
         BotCommand("paysupport", "Поддержка"),
     ]
+    mod_commands = default_commands + [
+        BotCommand("admin", "Панель и команды модератора"),
+        BotCommand("pro", "Список PRO по источникам"),
+    ]
     admin_commands = default_commands + [
-        BotCommand("admin", "Шпаргалка по админке"),
+        BotCommand("admin", "Админ-панель и шпаргалка"),
+        BotCommand("plans", "Управление тарифами"),
+        BotCommand("mods", "Управление модераторами"),
         BotCommand("pro", "Список PRO по источникам"),
         BotCommand("model", "Сменить модель Gemini"),
         BotCommand("backup", "Скачать бэкап БД"),
@@ -4122,7 +4377,16 @@ def setup_bot_commands():
     try:
         bot.set_my_commands(default_commands, scope=BotCommandScopeDefault())
         for admin_id in ADMIN_IDS:
-            bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
+            try:
+                bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
+            except Exception:
+                pass
+        for mod_id in list(_moderators):
+            if mod_id not in ADMIN_IDS:
+                try:
+                    bot.set_my_commands(mod_commands, scope=BotCommandScopeChat(chat_id=mod_id))
+                except Exception:
+                    pass
     except Exception as e:
         log_error(f"Не удалось выставить меню команд: {e}")
 
@@ -4130,113 +4394,51 @@ def setup_bot_commands():
 def format_user_status_short(user_id):
     free_limit, pro_tier, pro_until, _ = get_user_access(user_id)
     if is_admin(user_id):
-        return "👑 <b>Администратор</b> • без лимитов"
+        return "👑 <b>Владелец</b> • без лимитов"
+    mod_prefix = "🛡 <b>Модератор</b> • " if is_moderator(user_id) else ""
     extra_str = f" (+{free_limit} доп.)" if free_limit > 0 else ""
+    daily_lim = get_user_pro_daily_limit(user_id, pro_tier)
     if pro_tier == 2:
         left = get_pro_remaining_today(user_id, pro_tier)
-        return f"💎 <b>PRO Навсегда</b> • сегодня {left}/{PRO_LIFE_DAILY_LIMIT}{extra_str}"
+        return f"{mod_prefix}💎 <b>PRO Навсегда</b> • сегодня {left}/{daily_lim}{extra_str}"
     if pro_tier == 1:
         left = get_pro_remaining_today(user_id, pro_tier)
-        until_str = format_date_from_ts(pro_until) if pro_until > 0 else "—"
-        return f"👑 <b>PRO до {until_str}</b> • сегодня {left}/{PRO30_DAILY_LIMIT}{extra_str}"
+        until_str = format_datetime_from_ts(pro_until) if (pro_until > 0 and (pro_until - time.time()) < 86400 * 2) else (format_date_from_ts(pro_until) if pro_until > 0 else "—")
+        return f"{mod_prefix}👑 <b>PRO до {until_str}</b> • сегодня {left}/{daily_lim}{extra_str}"
     if pro_tier == 3:
         left = get_pro_remaining_today(user_id, pro_tier)
         until_str = format_date_from_ts(pro_until) if pro_until > 0 else "—"
-        return f"✨ <b>PRO Неделя до {until_str}</b> • сегодня {left}/{PRO7_DAILY_LIMIT}{extra_str}"
-    return f"⚡ <b>Базовый</b> • доступно сканов: <b>{free_limit}</b>"
-
-
-def format_score_delta(delta):
-    if delta is None:
-        return ""
-    if delta > 0.05:
-        return f"📈 +{delta:.1f} к прошлому скану"
-    if delta < -0.05:
-        return f"📉 {delta:.1f} к прошлому скану"
-    return "➖ без изменений к прошлому скану"
-
-
-def preview_score_delta(user_id, new_score):
-    if new_score is None:
-        return None
-    _, best_score, _, _, _, _, last_score, _ = get_user_profile_stats(user_id)
-    ref_score = last_score if last_score > 0.0 else best_score
-    if ref_score <= 0.0:
-        return None
-    return round(float(new_score) - float(ref_score), 1)
-
-
+        return f"{mod_prefix}✨ <b>PRO Неделя до {until_str}</b> • сегодня {left}/{daily_lim}{extra_str}"
+    return f"{mod_prefix}⚡ <b>Базовый</b> • доступно сканов: <b>{free_limit}</b>"
+# ... existing code ...
 def fulfill_crypto_payment(invoice_id, invoice_data=None, notify_user=True):
     resolved = mark_crypto_invoice_paid(invoice_id)
     if not resolved:
         return False, ""
     user_id, plan_id, promo_code, rub_amount = resolved
-    plan = PLANS.get(plan_id)
+    plan = get_plan_any(plan_id)
     if not plan:
         return False, ""
-
-    if promo_code:
-        consume_discount_promo(user_id, promo_code)
-    apply_plan_to_user(user_id, plan_id)
-
-    if notify_user:
-        try:
-            bot.send_message(
-                user_id,
-                f"✅ <b>Оплата через @CryptoBot подтверждена!</b>\n"
-                f"Активировано: <b>{html.escape(plan['title'])}</b>.",
-                parse_mode="HTML",
-            )
-        except Exception as e:
-            log_error(f"Не удалось уведомить юзера {user_id} об оплате CryptoBot: {e}")
-
-    _, _, _, uname, _, _, _, _ = get_user_profile_stats(user_id)
-    username = f"@{uname}" if uname else "без юзернейма"
-    promo_str = f" (промокод {html.escape(promo_code)})" if promo_code else ""
-    asset_info = ""
-    if isinstance(invoice_data, dict) and invoice_data.get("paid_asset"):
-        asset_info = f" [{invoice_data.get('paid_amount', '')} {invoice_data.get('paid_asset', '')}]"
-
-    for admin_id in ADMIN_IDS:
-        try:
-            bot.send_message(
-                admin_id,
-                f"💎 <b>Оплата @CryptoBot</b>\n"
-                f"Счёт: <code>#{invoice_id}</code>\n"
-                f"Юзер: <code>{user_id}</code> ({html.escape(username)})\n"
-                f"Тариф: {html.escape(plan['title'])} — <b>{rub_amount} ₽</b>{html.escape(asset_info)}{promo_str}",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-    return True, plan["title"]
-
-
-def on_crypto_invoice_expired(invoice_id):
-    mark_crypto_invoice_status(invoice_id, "expired")
-
-
-crypto_poller = CryptoInvoicePoller(
-    crypto_client,
-    fetch_active_fn=fetch_active_crypto_invoices_for_poller,
-    on_paid_fn=lambda inv_id, item: fulfill_crypto_payment(inv_id, item, notify_user=True),
-    on_expired_fn=on_crypto_invoice_expired,
-    interval=25,
-    log_fn=log_error,
-)
-
-
+# ... existing code ...
 def build_main_menu_view(user_id):
     free_limit, pro_tier, _, _ = get_user_access(user_id)
     status_line = format_user_status_short(user_id)
     scans_cnt, best_score, _, _, _, _, last_score, prev_score = get_user_profile_stats(user_id)
-    best_line = f" • Лучший балл: <b>{best_score:.1f}/8</b>" if best_score > 0 else ""
+    g = get_user_gender(user_id)
+    cfg = get_gender_config(g)
+    best_line = f" • Лучший: <b>{best_score:.1f}/8</b>" if best_score > 0 else ""
     delta_line = ""
     if last_score > 0 and prev_score > 0:
         d_txt = format_score_delta(round(last_score - prev_score, 1))
         if d_txt:
             delta_line = f"\nПоследний скан: <b>{last_score:.1f}/8</b> ({d_txt})"
+
+    promo_code, discount_pct = get_user_active_discount(user_id)
+    promo_hint = (
+        f"\n🎁 Активна скидка <b>-{discount_pct}%</b> (<code>{html.escape(promo_code)}</code>)"
+        if promo_code
+        else ""
+    )
 
     sub_hint = ""
     if (
@@ -4247,22 +4449,24 @@ def build_main_menu_view(user_id):
         and not is_channel_bonus_claimed(user_id)
     ):
         sub_hint = (
-            f"\n\n🎁 <b>Получи +{CHANNEL_SUB_BONUS} бесплатный скан:</b> "
-            "подпишись на наш канал кнопкой ниже!"
+            f"\n\n🎁 <b>Бонус +{CHANNEL_SUB_BONUS} бесплатный скан:</b> "
+            "подпишись на канал кнопкой ниже."
         )
 
     text = (
         "<b>ADONIS PSL • Биометрия лица</b>\n\n"
         f"<blockquote>{status_line}\n"
-        f"Сканов выполнено: <b>{scans_cnt}</b>{best_line}{delta_line}</blockquote>\n\n"
-        "Выбери режим ниже — анализ анфас по <b>500 точкам</b> (мужская/женская шкала), "
-        f"боковой профиль PRO или <b>Баттл 1 на 1</b>.{sub_hint}"
+        f"Шкала: <b>{cfg['label_short']}</b> • Сканов: <b>{scans_cnt}</b>{best_line}"
+        f"{delta_line}{promo_hint}</blockquote>\n\n"
+        "📸 Отправь фото лица прямо в чат или выбери режим ниже — "
+        "анализ по <b>500 точкам</b> (точная 3D-симметрия и кожа), профиль PRO или <b>Баттл 1 на 1</b>."
+        f"{sub_hint}"
     )
 
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(
         InlineKeyboardButton("📸 Анализ анфас", callback_data="scan_front_tip"),
-        InlineKeyboardButton("📐 Профиль (PRO)", callback_data="profile_scan"),
+        InlineKeyboardButton("📐 Профиль PRO", callback_data="profile_scan"),
     )
     markup.add(
         InlineKeyboardButton("⚔️ Баттл 1 на 1", callback_data="battle_start"),
@@ -4270,99 +4474,26 @@ def build_main_menu_view(user_id):
     )
     markup.add(
         InlineKeyboardButton("💎 Тарифы и сканы", callback_data="buy_menu"),
-        InlineKeyboardButton("🤝 Пригласить друга", callback_data="get_ref"),
-    )
-    if is_channel_bonus_enabled() and not is_channel_bonus_claimed(user_id):
-        markup.add(
-            InlineKeyboardButton("📖 Шкала PSL", callback_data="psl_scale"),
-            InlineKeyboardButton(
-                f"📢 +{CHANNEL_SUB_BONUS} скан за подписку",
-                callback_data="channel_bonus",
-            ),
-        )
-        markup.add(InlineKeyboardButton("🆘 Поддержка", callback_data="support_menu"))
-    else:
-        markup.add(
-            InlineKeyboardButton("📖 Шкала PSL", callback_data="psl_scale"),
-            InlineKeyboardButton("🆘 Поддержка", callback_data="support_menu"),
-        )
-    return text, markup
-
-
-def build_psl_scale_view(gender="m"):
-    g = normalize_gender(gender)
-    text = get_scale_html(g)
-    markup = InlineKeyboardMarkup(row_width=2)
-    if g == "m":
-        markup.add(InlineKeyboardButton("👩 Женская шкала", callback_data="scale_f"))
-    else:
-        markup.add(InlineKeyboardButton("👨 Мужская шкала", callback_data="scale_m"))
-    markup.add(
-        InlineKeyboardButton("📸 Сделать скан", callback_data="scan_front_tip"),
-        InlineKeyboardButton("👤 Мой профиль", callback_data="my_profile"),
-    )
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def build_profile_cabinet_view(user_id):
-    status_line = format_user_status_short(user_id)
-    scans_cnt, best_score, ref_count, _, _, _, last_score, prev_score = get_user_profile_stats(user_id)
-    pending_refs = get_pending_referrals_count(user_id)
-    g = get_user_gender(user_id)
-    cfg = get_gender_config(g)
-    best_str = (
-        f"<b>{best_score:.1f}/8</b> ({category_by_score(best_score, gender=g)})"
-        if best_score > 0
-        else "ещё нет"
-    )
-
-    last_line = ""
-    if last_score > 0:
-        delta_txt = format_score_delta(round(last_score - prev_score, 1)) if prev_score > 0 else ""
-        delta_part = f" • {delta_txt}" if delta_txt else ""
-        last_line = f"\nПоследний скан: <b>{last_score:.1f}/8</b>{delta_part}"
-
-    pending_part = f" (ожидают скан: {pending_refs})" if pending_refs > 0 else ""
-
-    promo_code, discount_pct = get_user_active_discount(user_id)
-    promo_line = (
-        f"\nАктивный промокод: <code>{html.escape(promo_code)}</code> (<b>-{discount_pct}%</b>)"
-        if promo_code
-        else ""
-    )
-
-    uname = get_bot_username()
-    ref_block = (
-        f"\n🔗 Реф-ссылка:\n<code>https://t.me/{uname}?start=ref_{user_id}</code>"
-        if uname
-        else ""
-    )
-
-    text = (
-        "<b>👤 Мой профиль</b>\n\n"
-        f"<blockquote>{status_line}\n"
-        f"ID: <code>{user_id}</code>\n"
-        f"Шкала по умолчанию: <b>{cfg['label_short']}</b>\n"
-        f"Всего сканов: <b>{scans_cnt}</b>\n"
-        f"Лучший результат: {best_str}{last_line}\n"
-        f"Засчитано друзей: <b>{ref_count}</b>{pending_part}{promo_line}</blockquote>"
-        f"{ref_block}"
-    )
-
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("💎 Пополнить / PRO", callback_data="buy_menu"),
         InlineKeyboardButton("🎁 Промокод", callback_data="enter_promo"),
     )
     markup.add(
-        InlineKeyboardButton("🤝 Рефералка", callback_data="get_ref"),
+        InlineKeyboardButton("🤝 Пригласить друзей", callback_data="get_ref"),
         InlineKeyboardButton("📖 Шкала PSL", callback_data="psl_scale"),
     )
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
+    if is_channel_bonus_enabled() and not is_channel_bonus_claimed(user_id):
+        markup.add(
+            InlineKeyboardButton(f"📢 +{CHANNEL_SUB_BONUS} скан за канал", callback_data="channel_bonus"),
+            InlineKeyboardButton("🆘 Поддержка", callback_data="support_menu"),
+        )
+    else:
+        markup.add(InlineKeyboardButton("🆘 Поддержка", callback_data="support_menu"))
+
+    if is_admin(user_id):
+        markup.add(InlineKeyboardButton("👑 Админ-панель", callback_data="staff_panel"))
+    elif is_moderator(user_id):
+        markup.add(InlineKeyboardButton("🛡 Панель модератора", callback_data="staff_panel"))
     return text, markup
-
-
+# ... existing code ...
 def build_buy_menu_view(user_id=None):
     promo_code, discount_pct = get_user_active_discount(user_id) if user_id is not None else ("", 0)
     promo_banner = (
@@ -4371,48 +4502,48 @@ def build_buy_menu_view(user_id=None):
         else ""
     )
 
-    lines = []
+    pack_lines = []
+    pro_lines = []
     has_crypto = crypto_client.is_enabled()
-    for plan_id, plan in PLANS.items():
+
+    with _plans_lock:
+        current_plans = list(PLANS.items())
+
+    for plan_id, plan in current_plans:
         pr = get_plan_pricing(plan_id, user_id=user_id)
         if has_crypto:
             if pr["discount_pct"] > 0:
                 price_txt = (
-                    f"<s>{pr['orig_stars']} ⭐</s> <b>{pr['stars']} ⭐</b> / "
+                    f"<s>{pr['orig_stars']} ⭐</s> <b>{pr['stars']} ⭐</b> • "
                     f"<s>{pr['orig_rub']} ₽</s> <b>{pr['rub']} ₽</b>"
                 )
             else:
-                price_txt = f"{pr['stars']} ⭐ / {pr['rub']} ₽"
+                price_txt = f"<b>{pr['stars']} ⭐</b> • <b>{pr['rub']} ₽</b>"
         else:
             if pr["discount_pct"] > 0:
                 price_txt = f"<s>{pr['orig_stars']} ⭐</s> <b>{pr['stars']} ⭐</b>"
             else:
-                price_txt = f"{pr['stars']} ⭐"
+                price_txt = f"<b>{pr['stars']} ⭐</b>"
 
-        if plan_id == "pack15":
-            lines.append(f"• <b>{html.escape(plan['title'])}</b> — {price_txt} <i>(выгоднее)</i>")
-        elif plan_id == "pro7":
-            lines.append(
-                f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
-                f"  <i>{PRO7_DAILY_LIMIT} сканов/день + профиль + план роста + повышенный приоритет</i>"
-            )
-        elif plan_id == "pro30":
-            lines.append(
-                f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
-                f"  <i>{PRO30_DAILY_LIMIT} сканов/день + профиль + план роста + приоритет</i>"
-            )
-        elif plan_id == "pro180":
-            lines.append(
-                f"• <b>{html.escape(plan['title'])}</b> — {price_txt} <i>(выгода 3x)</i>\n"
-                f"  <i>{PRO30_DAILY_LIMIT} сканов/день на {PRO180_DAYS} дней + профиль + план роста</i>"
-            )
-        elif plan_id == "pro_life":
-            lines.append(
-                f"• <b>{html.escape(plan['title'])}</b> — {price_txt}\n"
-                f"  <i>{PRO_LIFE_DAILY_LIMIT} сканов/день + профиль + план роста + топ-приоритет</i>"
-            )
+        ptype = plan.get("type", "pack")
+        if ptype == "pack":
+            badge = " <i>(выгоднее)</i>" if plan_id == "pack15" else ""
+            pack_lines.append(f"• <b>{html.escape(plan['title'])}</b> — {price_txt}{badge}")
         else:
-            lines.append(f"• <b>{html.escape(plan['title'])}</b> — {price_txt}")
+            dl = int(plan.get("daily_limit") or 0)
+            if not dl:
+                dl = PRO_LIFE_DAILY_LIMIT if ptype == "pro_life" else (PRO7_DAILY_LIMIT if ptype == "pro7" else PRO30_DAILY_LIMIT)
+            tag = " <i>(выгода 3x)</i>" if plan_id == "pro180" else ""
+            pro_lines.append(
+                f"• <b>{html.escape(plan['title'])}</b> — {price_txt}{tag}\n"
+                f"  <i>до {dl} сканов/день • профиль • план роста • приоритет</i>"
+            )
+
+    sections = []
+    if pack_lines:
+        sections.append("<b>⚡ Пакеты сканов (не сгорают):</b>\n<blockquote>" + "\n".join(pack_lines) + "</blockquote>")
+    if pro_lines:
+        sections.append("<b>👑 PRO-подписки:</b>\n<blockquote>" + "\n".join(pro_lines) + "</blockquote>")
 
     pay_note = (
         "Оплата через <b>Telegram Stars</b> и <b>@CryptoBot</b> (USDT, TON и др.) активируется автоматически."
@@ -4420,14 +4551,11 @@ def build_buy_menu_view(user_id=None):
         else "Оплата через <b>Telegram Stars</b> активируется мгновенно."
     )
 
-    text = (
-        "<b>💎 Тарифы и сканы</b>\n\n"
-        f"{promo_banner}"
-        "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
-        f"{pay_note}"
-    )
+    body_txt = "\n\n".join(sections) if sections else "<i>Активные тарифы временно отсутствуют.</i>"
+    text = f"<b>💎 Тарифы и сканы</b>\n\n{promo_banner}{body_txt}\n\n{pay_note}"
+
     markup = InlineKeyboardMarkup(row_width=1)
-    for plan_id, plan in PLANS.items():
+    for plan_id, plan in current_plans:
         pr = get_plan_pricing(plan_id, user_id=user_id)
         disc_tag = f" (-{pr['discount_pct']}%)" if pr["discount_pct"] > 0 else ""
         btn_price = f"{pr['stars']} ⭐ / {pr['rub']} ₽" if has_crypto else f"{pr['stars']} ⭐"
@@ -4437,346 +4565,187 @@ def build_buy_menu_view(user_id=None):
                 callback_data=f"plan_{plan_id}",
             )
         )
-    markup.add(InlineKeyboardButton("🎁 Ввести промокод", callback_data="enter_promo"))
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
+    markup.add(
+        InlineKeyboardButton("🎁 Ввести промокод", callback_data="enter_promo"),
+        InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"),
+    )
     return text, markup
 
 
 def build_crypto_invoice_view(plan_id, invoice_id, rub_amount, pay_url, expires_at, promo_code="", discount_pct=0):
-    plan = PLANS[plan_id]
-    promo_note = (
-        f"\nПромокод: <code>{html.escape(promo_code)}</code> (<b>-{discount_pct}%</b>)"
-        if promo_code and discount_pct > 0
-        else (f"\nПромокод: <code>{html.escape(promo_code)}</code>" if promo_code else "")
-    )
-    ttl_str = format_time_left(expires_at)
-    text = (
-        f"<b>💎 Оплата через @CryptoBot: {html.escape(plan['title'])}</b>\n\n"
-        f"<blockquote>Счёт: <code>#{invoice_id}</code>\n"
-        f"Сумма: <b>{rub_amount} ₽</b> (оплата в USDT / TON / др. по курсу CryptoBot){promo_note}\n"
-        f"Действителен: <b>{ttl_str}</b></blockquote>\n\n"
-        "1. Нажми <b>«Оплатить в @CryptoBot»</b> и проведи платёж.\n"
-        "2. После оплаты нажми <b>«Проверить оплату»</b> (или дождись авто-зачисления в течение 30 сек)."
-    )
-    markup = InlineKeyboardMarkup(row_width=1)
-    if pay_url:
-        markup.add(InlineKeyboardButton("💎 Оплатить в @CryptoBot", url=pay_url))
-    markup.add(InlineKeyboardButton("🔄 Проверить оплату", callback_data=f"cryptochk_{invoice_id}"))
-    markup.add(InlineKeyboardButton("❌ Отменить счёт", callback_data=f"cryptocancel_{invoice_id}"))
-    markup.add(InlineKeyboardButton("⬅️ К тарифам", callback_data="buy_menu"))
-    return text, markup
-
-
-def _build_progress_bar(current, target, width=10):
-    ratio = max(0.0, min(1.0, current / max(1, target)))
-    filled = int(round(ratio * width))
-    return "█" * filled + "░" * (width - filled)
-
-
-def build_ref_view(user_id):
-    username = get_bot_username()
-    if not username:
-        return "⏳ Не удалось сформировать ссылку. Попробуй через пару секунд.", InlineKeyboardMarkup()
-
-    _, _, ref_count, _, _, _, _, _ = get_user_profile_stats(user_id)
-    pending_refs = get_pending_referrals_count(user_id)
-    ref_link = f"https://t.me/{username}?start=ref_{user_id}"
-    share_text = "Оцени внешность по 8-балльной шкале в Adonis PSL:"
-    share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={quote(share_text)}"
-
-    ladder_lines = []
-    next_target = None
-    for req_refs, pro_days in REF_MILESTONES:
-        if ref_count >= req_refs:
-            ladder_lines.append(f"✅ <b>{req_refs} друзей</b> → PRO на {pro_days} дн.")
-        else:
-            if next_target is None:
-                next_target = (req_refs, pro_days)
-            ladder_lines.append(f"🔒 <b>{req_refs} друзей</b> → PRO на {pro_days} дн.")
-
-    if next_target:
-        req_refs, pro_days = next_target
-        bar = _build_progress_bar(ref_count, req_refs, width=10)
-        left = req_refs - ref_count
-        progress_txt = (
-            f"\nДо <b>PRO на {pro_days} дн.</b>: <code>[{bar}]</code> "
-            f"<b>{ref_count}/{req_refs}</b> (осталось {left})"
-        )
-    else:
-        progress_txt = "\n🏆 <b>Все ступени реферальной лестницы пройдены!</b>"
-
-    pending_line = (
-        f"\nОжидают первого скана: <b>{pending_refs}</b>"
-        if pending_refs > 0
-        else ""
-    )
-
-    first_req, first_days = REF_MILESTONES[0]
-    bonus_line = (
-        f"За каждого нового пользователя по твоей ссылке, сделавшего хотя бы 1 скан, начисляется <b>+{REFERRAL_BONUS} бесплатный скан</b>."
-        if REFERRAL_BONUS > 0
-        else f"Приглашай друзей по своей ссылке и открывай бесплатный <b>PRO-доступ</b> (от {first_req} друзей = PRO на {first_days} дн.).\n"
-             "<i>Друг засчитывается после того, как сделает хотя бы 1 скан в боте.</i>"
-    )
-
-    text = (
-        "<b>🤝 Пригласить друзей</b>\n\n"
-        f"<blockquote>{bonus_line}\n"
-        f"Засчитано друзей: <b>{ref_count}</b>{pending_line}{progress_txt}</blockquote>\n\n"
-        "<b>🏆 Реферальная лестница:</b>\n"
-        + "\n".join(ladder_lines)
-        + f"\n\nТвоя ссылка (нажми, чтобы скопировать):\n<code>{html.escape(ref_link)}</code>"
-    )
-    markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton("📤 Поделиться ссылкой", url=share_url))
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def build_channel_bonus_view():
-    url = get_channel_url()
-    text = (
-        f"<b>📢 Бонус +{CHANNEL_SUB_BONUS} бесплатный скан</b>\n\n"
-        "<blockquote>Подпишись на наш официальный Telegram-канал с обновлениями, разборами и промокодами, "
-        "затем нажми кнопку проверки ниже.</blockquote>"
-    )
-    markup = InlineKeyboardMarkup(row_width=1)
-    if url:
-        markup.add(InlineKeyboardButton("📣 Перейти в канал", url=url))
-    markup.add(InlineKeyboardButton("✅ Проверить подписку", callback_data="check_sub"))
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def build_support_view():
-    support_url = get_support_url()
-    text = (
-        "<b>🆘 Поддержка</b>\n\n"
-        "<blockquote>Оплата через <b>Telegram Stars</b> и <b>@CryptoBot</b> начисляется автоматически. "
-        "Если оплата через @CryptoBot не зачислилась сразу, нажми кнопку «Проверить оплату» под счётом.</blockquote>\n\n"
-        "Если возник вопрос по оплате или работе бота — напиши напрямую администратору:"
-    )
-    markup = InlineKeyboardMarkup(row_width=1)
-    if support_url:
-        markup.add(InlineKeyboardButton("💬 Написать администратору", url=support_url))
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def send_adult_confirm(chat_id):
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ Мне есть 18 лет", callback_data="confirm_18"))
-    bot.send_message(
-        chat_id,
-        "Доступ к оценке внешности разрешён только пользователям 18+.\n"
-        "Подтверди свой возраст кнопкой ниже:",
-        reply_markup=markup,
-    )
-
-
-def parse_referrer_id(text):
-    parts = (text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        return None
-    m = re.match(r"^ref_(\d+)$", parts[1].strip())
-    return int(m.group(1)) if m else None
-
-
-def parse_start_promo(text):
-    parts = (text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        return None
-    m = re.match(r"^promo_([A-Za-z0-9_\-]{2,24})$", parts[1].strip())
-    return m.group(1).upper() if m else None
-
-
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    user_id = message.from_user.id
-    clear_pending_modes(user_id)
-    if is_user_banned(user_id):
-        bot.send_message(message.chat.id, "⛔ Доступ к боту ограничен.")
-        return
-    if not check_rate_limit(user_id, "cmd", min_interval=1.0, max_per_min=15):
-        return
-
-    referrer_id = parse_referrer_id(message.text)
-    start_promo = parse_start_promo(message.text)
-    register_user_if_new(message.from_user, referrer_id=referrer_id)
-
-    if start_promo:
-        _, _, promo_msg = activate_promocode_for_user(user_id, start_promo)
-        bot.send_message(message.chat.id, promo_msg, parse_mode="HTML")
-
-    _, _, _, is_adult = get_user_access(user_id)
-    text, markup = build_main_menu_view(user_id)
-    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
-
-    if not is_adult and not is_admin(user_id):
-        send_adult_confirm(message.chat.id)
-
-
-@bot.message_handler(commands=["buy"])
-def cmd_buy(message):
-    touch_user(message.from_user)
-    if is_user_banned(message.from_user.id):
-        return
-    if not check_rate_limit(message.from_user.id, "cmd", min_interval=1.0, max_per_min=15):
-        return
-    clear_pending_modes(message.from_user.id)
-    text, markup = build_buy_menu_view(message.from_user.id)
-    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
-
-
-@bot.message_handler(commands=["ref"])
-def cmd_ref(message):
-    touch_user(message.from_user)
-    if is_user_banned(message.from_user.id):
-        return
-    if not check_rate_limit(message.from_user.id, "cmd", min_interval=1.0, max_per_min=15):
-        return
-    clear_pending_modes(message.from_user.id)
-    text, markup = build_ref_view(message.from_user.id)
-    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
-
-
-@bot.message_handler(commands=["scale"])
-def cmd_scale(message):
-    touch_user(message.from_user)
-    if is_user_banned(message.from_user.id):
-        return
-    if not check_rate_limit(message.from_user.id, "cmd", min_interval=1.0, max_per_min=15):
-        return
-    clear_pending_modes(message.from_user.id)
-    text, markup = build_psl_scale_view(get_user_gender(message.from_user.id))
-    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
-
-
-@bot.message_handler(commands=["paysupport"])
-def cmd_paysupport(message):
-    touch_user(message.from_user)
-    if is_user_banned(message.from_user.id):
-        return
-    if not check_rate_limit(message.from_user.id, "cmd", min_interval=1.0, max_per_min=15):
-        return
-    clear_pending_modes(message.from_user.id)
-    text, markup = build_support_view()
-    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup)
-
-
+    plan = get_plan_any(plan_id) or {"title": plan_id}
+# ... existing code ...
 def get_admin_help_text():
     return (
-        "<b>👑 Админ-команды (через точку)</b>\n\n"
+        "<b>👑 Команды владельца (через точку)</b>\n\n"
+        "<b>💎 Тарифы:</b>\n"
         "<blockquote>"
-        "• <code>. бэкап</code> (или <code>/backup</code>) — скачать актуальный .db-файл БД\n"
-        "• <code>. восстановить</code> (или <code>/restore</code>) — загрузить .db-файл и вернуть базу\n"
-        "• <code>. создать промокод 10% ADONIS 50 24ч</code> — создать промо\n"
-        "  <i>Награда: 10% / 2скана / 3pro | лимит и время (30м/24ч/7д) опц.</i>\n"
-        "• <code>. промокоды</code> — список промокодов и активаций\n"
-        "• <code>. удалить промокод ADONIS</code> — отключить промокод\n"
-        "• <code>. выдать всем 1</code> — выдать +N сканов всем пользователям\n"
-        "• <code>. забрать у всех 1</code> / <code>все</code> — списать N (или все) сканы у всех\n"
-        "• <code>. забрать стартовый</code> — забрать 1 неиспользованный старт-скан у новичков\n"
+        "• <code>. тарифы</code> (или <code>/plans</code>) — список всех тарифов\n"
+        "• <code>. добавить тариф id тип зв руб Название [лимит/д]</code>\n"
+        "  <i>Типы: 5сканов / 12ч / 7д / 30д / навсегда</i>\n"
+        "  <i>Пример:</i> <code>. добавить тариф pro14 14д 220 400 ⚡ PRO 14 дней 12/д</code>\n"
+        "• <code>. цена pack5 50 100</code> — изменить цену (звёзды и рубли)\n"
+        "• <code>. тариф выкл id</code> / <code>. тариф вкл id</code> — скрыть/показать\n"
+        "• <code>. удалить тариф id</code> | <code>. сбросить тарифы</code>"
+        "</blockquote>\n\n"
+        "<b>🎁 Промокоды (любые):</b>\n"
+        "<blockquote>"
+        "• <code>. создать промокод НАГРАДА КОД [лимит] [срок]</code>\n"
+        "  <i>Награда:</i> <code>20%</code> | <code>5сканов</code> | <code>30м</code> | <code>2ч</code> | "
+        "<code>3д</code> | <code>1нед</code> | <code>навсегда</code> | <code>тариф:pro7</code>\n"
+        "  <i>Пример:</i> <code>. создать промокод 12ч VIP12 20 24ч</code>\n"
+        "• <code>. выдать промокод @user КОД</code> — сразу активировать юзеру\n"
+        "• <code>. промокоды</code> | <code>. удалить промокод КОД</code>"
+        "</blockquote>\n\n"
+        "<b>🛡 Модераторы и юзеры:</b>\n"
+        "<blockquote>"
+        "• <code>. модераторы</code> (или <code>/mods</code>) — список модераторов\n"
+        "• <code>. добавить модератора @user</code> / <code>. снять модератора @user</code>\n"
         "• <code>. выдать сканы @user 10</code> / <code>. забрать сканы @user 5</code>\n"
-        "• <code>. выдать премиум @user 7</code> / <code>30</code> / <code>180</code> / <code>навсегда</code>\n"
+        "• <code>. выдать премиум @user 2ч/7д/30/навсегда</code> / <code>. забрать премиум @user</code>\n"
+        "• <code>. выдать всем 1</code> / <code>. забрать у всех 1/все</code> / <code>. забрать стартовый</code>\n"
+        "• <code>. бан @user</code> / <code>. разбан @user</code> | <code>. инфо @user</code>"
+        "</blockquote>\n\n"
+        "<b>⚙️ Система и аналитика:</b>\n"
+        "<blockquote>"
+        "• <code>. стата</code> | <code>. про [фильтр]</code> | <code>. юзеры [15]</code>\n"
+        "• <code>. модель [имя]</code> | <code>. рассылка</code> | <code>. очистить кэш</code>\n"
+        "• <code>. бэкап</code> | <code>. восстановить</code>"
+        "</blockquote>"
+    )
+
+
+def get_mod_help_text():
+    return (
+        "<b>🛡 Команды модератора (через точку)</b>\n\n"
+        "<blockquote>"
+        "• <code>. стата</code> — сводка по боту\n"
+        "• <code>. про [фильтр]</code> (или <code>/pro</code>) — список PRO по источникам\n"
+        "• <code>. юзеры [15]</code> — последние пользователи\n"
+        "• <code>. инфо @user</code> — досье пользователя\n"
+        "• <code>. промокоды</code> — список активных промокодов\n"
+        "• <code>. бан @user</code> / <code>. разбан @user</code> — блокировка юзеров\n"
+        "• <code>. выдать сканы @user 5</code> / <code>. забрать сканы @user 5</code>\n"
+        "• <code>. выдать премиум @user 2ч/7д/30</code> — выдать срочный PRO\n"
         "• <code>. забрать премиум @user</code> — снять PRO\n"
-        "• <code>. модель</code> — меню смены модели Gemini (или <code>. модель имя</code>)\n"
-        "• <code>. стата</code> — сводка по боту (+ разбивка PRO по источникам)\n"
-        "• <code>. про [фильтр]</code> (или <code>/pro</code>) — кто с PRO (друзья / неделя / месяц / 6мес / навсегда / купленные / промо / админ)\n"
-        "• <code>. юзеры [15]</code> — последние пользователи и их активность\n"
-        "• <code>. инфо @user</code> — досье по юзеру (вкл. источник PRO)\n"
-        "• <code>. рассылка</code> — рассылка с предпросмотром\n"
-        "• <code>. бан @user</code> / <code>. разбан @user</code>\n"
-        "• <code>. очистить кэш</code> — сбросить кэш фото\n"
         "• <code>. админ</code> — эта шпаргалка"
         "</blockquote>\n\n"
         "Вместо <code>@user</code> можно указывать числовой <code>ID</code>."
     )
 
 
-def build_model_manager_view():
-    active = get_active_models()
-    active_str = "\n".join(f"• <code>{html.escape(m)}</code>" for m in active)
+def build_staff_panel_view(user_id):
+    owner = is_admin(user_id)
+    role_title = "👑 Админ-панель" if owner else "🛡 Панель модератора"
     text = (
-        "<b>🤖 Управление моделью Gemini</b>\n\n"
-        f"<blockquote>Активная сейчас:\n{active_str}</blockquote>\n\n"
-        "Выбери быстрый пресет кнопкой ниже, введи свою модель вручную "
-        "или напиши команду:\n"
-        "<code>. модель gemini-3.5-flash-lite</code>\n"
-        "<i>Можно указать несколько через запятую (запасной фолбэк).</i>"
+        f"<b>{role_title}</b>\n\n"
+        "Быстрое управление ботом в один клик — выбери нужный раздел ниже:"
     )
-    markup = InlineKeyboardMarkup(row_width=1)
-    for preset in PRESET_MODELS:
-        prefix = "✅ " if active == [preset] else ""
-        markup.add(InlineKeyboardButton(f"{prefix}{preset}", callback_data=f"setmodel_{preset}"))
-    markup.add(InlineKeyboardButton("✏️ Ввести свою модель", callback_data="model_custom"))
-    markup.add(InlineKeyboardButton("🔄 Сбросить паузу 404/429", callback_data="model_reset_cd"))
-    markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu"))
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("📊 Статистика", callback_data="staff_stats"),
+        InlineKeyboardButton("👑 Список PRO", callback_data="staff_pro"),
+    )
+    markup.add(
+        InlineKeyboardButton("🎁 Промокоды", callback_data="staff_promos"),
+        InlineKeyboardButton("📖 Все команды", callback_data="staff_help"),
+    )
+    if owner:
+        markup.add(
+            InlineKeyboardButton("💎 Тарифы", callback_data="staff_plans"),
+            InlineKeyboardButton("🛡 Модераторы", callback_data="staff_mods"),
+        )
+        markup.add(
+            InlineKeyboardButton("🤖 Модель Gemini", callback_data="staff_models"),
+            InlineKeyboardButton("💾 Бэкап БД", callback_data="staff_backup"),
+        )
+        markup.add(InlineKeyboardButton("📢 Новая рассылка", callback_data="staff_broadcast"))
+    markup.add(InlineKeyboardButton("⬅️ Главное меню", callback_data="main_menu"))
     return text, markup
 
 
-def get_bot_stats_text():
-    now = int(time.time())
-    today = get_today_str()
-    with db_conn() as conn:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM users")
-        total = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE date(created_at, 'localtime') = ?", (today,))
-        new_today = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) IN (1, 3) AND pro_until > ?", (now,))
-        pro_timed_cnt = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(pro_tier, 0) = 2")
-        pro_life_cnt = c.fetchone()[0]
-        c.execute(
-            """
-            SELECT LOWER(COALESCE(pro_source, '')), COALESCE(pro_tier, 0), COUNT(*)
-            FROM users
-            WHERE COALESCE(pro_tier, 0) = 2
-               OR (COALESCE(pro_tier, 0) IN (1, 3) AND COALESCE(pro_until, 0) > ?)
-            GROUP BY LOWER(COALESCE(pro_source, '')), COALESCE(pro_tier, 0)
-            """,
-            (now,),
+def build_plans_admin_view():
+    all_p = get_all_plans_db()
+    lines = []
+    for pid, p in all_p.items():
+        icon = "✅" if p.get("is_active", 1) else "🙈"
+        ptype = p["type"]
+        if ptype == "pack":
+            meta = f"{p['amount']} сканов"
+        elif ptype == "pro_life":
+            dl = p["daily_limit"] or PRO_LIFE_DAILY_LIMIT
+            meta = f"навсегда ({dl}/д)"
+        elif ptype == "pro_hours":
+            dl = p["daily_limit"] or PRO30_DAILY_LIMIT
+            meta = f"{p['amount']}ч ({dl}/д)"
+        else:
+            dl = p["daily_limit"] or (PRO7_DAILY_LIMIT if ptype == "pro7" else PRO30_DAILY_LIMIT)
+            meta = f"{p['amount']}д ({dl}/д)"
+        lines.append(
+            f"{icon} <code>{html.escape(pid)}</code> — <b>{html.escape(p['title'])}</b>\n"
+            f"   {p['stars']} ⭐ / {p['rub']} ₽ • {meta}"
         )
-        pro_src_rows = c.fetchall()
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 1")
-        banned_cnt = c.fetchone()[0]
-        c.execute("SELECT COALESCE(SUM(scans_count), 0), COALESCE(SUM(referrals_count), 0) FROM users")
-        total_scans, total_refs = c.fetchone()
-        c.execute("SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM stars_payments")
-        stars_cnt, stars_sum = c.fetchone()
-        c.execute("SELECT COUNT(*), COALESCE(SUM(rub_amount), 0) FROM crypto_payments WHERE status = 'paid'")
-        crypto_cnt, crypto_sum = c.fetchone()
-        c.execute("SELECT COUNT(*) FROM payment_requests WHERE status = 'approved'")
-        legacy_card_cnt = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM photo_cache")
-        cached = c.fetchone()[0]
-        c.execute("SELECT COALESCE(scans, 0) FROM daily_stats WHERE day = ?", (today,))
-        row_today = c.fetchone()
-        scans_today = row_today[0] if row_today else 0
-        c.execute(
-            """
-            SELECT COUNT(*) FROM promocodes
-            WHERE is_active = 1
-              AND (expires_at = 0 OR expires_at > ?)
-              AND (max_uses = 0 OR used_count < max_uses)
-            """,
-            (now,),
-        )
-        active_promos = c.fetchone()[0]
 
+    body = "\n".join(lines) if lines else "Тарифов нет."
+    text = (
+        "<b>💎 Управление тарифами</b>\n\n"
+        f"<blockquote>{body}</blockquote>\n\n"
+        "<b>Команды:</b>\n"
+        "• <code>. цена pack5 50 100</code>\n"
+        "• <code>. добавить тариф id тип зв руб Название [12/д]</code>\n"
+        "• <code>. тариф выкл id</code> / <code>. тариф вкл id</code>\n"
+        "• <code>. удалить тариф id</code> | <code>. сбросить тарифы</code>"
+    )
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("🔄 Обновить", callback_data="staff_plans"),
+        InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
+    )
+    return text, markup
+
+
+def build_mods_admin_view():
+    rows = list_moderators_db()
+    if rows:
+        lines = []
+        for uid, uname, fname, _ in rows:
+            tag = f"@{uname}" if uname else (fname or str(uid))
+            lines.append(f"• 🛡 <code>{uid}</code> ({html.escape(tag[:24])})")
+        body = "\n".join(lines)
+    else:
+        body = "Модераторов пока нет."
+
+    text = (
+        f"<b>🛡 Модераторы ({len(rows)})</b>\n\n"
+        f"<blockquote>{body}</blockquote>\n\n"
+        "Назначить: <code>. добавить модератора @user</code>\n"
+        "Снять: <code>. снять модератора @user</code>"
+    )
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("🔄 Обновить", callback_data="staff_mods"),
+        InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
+    )
+    return text, markup
+# ... existing code ...
     src_counts = {
         "pro7": 0,
         "pro30": 0,
         "pro180": 0,
         "pro_life": 0,
+        "custom": 0,
         "ref": 0,
         "promo": 0,
         "admin": 0,
     }
+    all_plan_ids = set(get_all_plans_db().keys()) | set(DEFAULT_PLANS.keys())
     for src, _, cnt in pro_src_rows:
-        key = src if src in src_counts else "admin"
-        src_counts[key] += cnt
+        if src in src_counts:
+            src_counts[src] += cnt
+        elif src in all_plan_ids:
+            src_counts["custom"] += cnt
+        else:
+            src_counts["admin"] += cnt
 
     mp_status = "✅ активен" if is_mediapipe_available() else "⚠️ визуальный режим"
     cb_status = (
@@ -4785,20 +4754,22 @@ def get_bot_stats_text():
         else "⚪ выключен"
     )
     models_str = ", ".join(get_active_models())
+    mods_cnt = len(_moderators)
+    custom_part = f" / каст. <b>{src_counts['custom']}</b>" if src_counts["custom"] > 0 else ""
     return (
         "<b>📊 Статистика ADONIS PSL</b>\n\n"
         "<blockquote>"
-        f"Пользователей: <b>{total}</b> (новых сегодня: <b>+{new_today}</b>)\n"
+        f"Пользователей: <b>{total}</b> (новых сегодня: <b>+{new_today}</b>) | Модераторов: <b>{mods_cnt}</b>\n"
         f"PRO (срочный): <b>{pro_timed_cnt}</b> | PRO Навсегда: <b>{pro_life_cnt}</b> | Бан: <b>{banned_cnt}</b>\n"
         f"PRO источники: 💳 нед. <b>{src_counts['pro7']}</b> / мес. <b>{src_counts['pro30']}</b> / "
-        f"6м <b>{src_counts['pro180']}</b> / ∞ <b>{src_counts['pro_life']}</b> | "
+        f"6м <b>{src_counts['pro180']}</b> / ∞ <b>{src_counts['pro_life']}</b>{custom_part} | "
         f"🤝 друзья <b>{src_counts['ref']}</b> | 🎁 промо <b>{src_counts['promo']}</b> | 👑 адм. <b>{src_counts['admin']}</b>\n"
         f"Всего сканов: <b>{total_scans}</b> (сегодня: <b>+{scans_today}</b>) | Рефералов: <b>{total_refs}</b>\n"
         f"Stars: <b>{stars_cnt}</b> ({stars_sum} ⭐) | CryptoBot: <b>{crypto_cnt}</b> ({crypto_sum} ₽)\n"
         f"Архив карт: <b>{legacy_card_cnt}</b> | CryptoBot: <b>{cb_status}</b>\n"
         f"Очередь: <b>{_scan_queue.qsize()}</b> | Кэш фото: <b>{cached}/{PHOTO_CACHE_LIMIT}</b> | Промо: <b>{active_promos}</b>\n"
-        f"Модели: <code>{html.escape(models_str)}</code>\n"
-        f"MediaPipe 500 точек: <b>{mp_status}</b>\n"
+        f"Тарифов активно: <b>{len(PLANS)}</b> | Модели: <code>{html.escape(models_str)}</code>\n"
+        f"MediaPipe 500 точек + CV кожи: <b>{mp_status}</b>\n"
         f"БД: <code>{html.escape(DB_PATH)}</code>"
         "</blockquote>"
     )
@@ -4810,19 +4781,21 @@ def build_user_dossier_text(target_id):
     pending_refs = get_pending_referrals_count(target_id)
     g_label = get_gender_config(get_user_gender(target_id))["label_short"]
     pro_source = get_user_pro_source(target_id) if pro_tier > 0 else ""
+    daily_lim = get_user_pro_daily_limit(target_id, pro_tier)
 
     extra_str = f" + {free_limit} доп." if free_limit > 0 else ""
     if pro_tier == 2:
-        tier_str = f"💎 PRO Навсегда (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO_LIFE_DAILY_LIMIT}{extra_str})"
+        tier_str = f"💎 PRO Навсегда (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{daily_lim}{extra_str})"
     elif pro_tier == 1:
-        tier_str = f"👑 PRO до {format_date_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO30_DAILY_LIMIT}{extra_str})"
+        tier_str = f"👑 PRO до {format_datetime_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{daily_lim}{extra_str})"
     elif pro_tier == 3:
-        tier_str = f"✨ PRO Неделя до {format_date_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{PRO7_DAILY_LIMIT}{extra_str})"
+        tier_str = f"✨ PRO Неделя до {format_datetime_from_ts(pro_until)} (сегодня {get_pro_remaining_today(target_id, pro_tier)}/{daily_lim}{extra_str})"
     else:
         tier_str = f"⚡ Базовый (сканов: {free_limit})"
 
     source_line = f"\nИсточник PRO: <b>{format_pro_source(pro_source, pro_tier)}</b>" if pro_tier > 0 else ""
     pending_part = f" (ожидают скан: {pending_refs})" if pending_refs > 0 else ""
+    role_str = "👑 Владелец" if is_admin(target_id) else ("🛡 Модератор" if is_moderator(target_id) else "👤 Пользователь")
 
     uname_str = f"@{uname}" if uname else "нет"
     ban_str = "⛔ Забанен" if banned else "✅ Активен"
@@ -4835,7 +4808,7 @@ def build_user_dossier_text(target_id):
     return (
         "<b>🗂 Досье пользователя</b>\n\n"
         "<blockquote>"
-        f"ID: <code>{target_id}</code>\n"
+        f"ID: <code>{target_id}</code> | Роль: <b>{role_str}</b>\n"
         f"Username: {html.escape(uname_str)}\n"
         f"Имя: {html.escape(fname or '—')}\n"
         f"Статус: {ban_str} | 18+: {'да' if is_adult else 'нет'} | Шкала: {g_label}\n"
@@ -4844,23 +4817,9 @@ def build_user_dossier_text(target_id):
         f"Рефералов: <b>{ref_count}</b>{pending_part}"
         "</blockquote>"
     )
-
-
-_PRO_SHORT_TAG = {
-    "pro7": "нед.",
-    "pro30": "мес.",
-    "pro180": "6м",
-    "pro_life": "∞купл.",
-    "ref": "друзья",
-    "promo": "промо",
-    "admin": "адм.",
-}
-
-
-def build_pro_list_text(filter_arg=""):
-    now = int(time.time())
-    flt = (filter_arg or "").strip().lower()
-
+# ... existing code ...
+    all_plan_ids = set(get_all_plans_db().keys()) | set(DEFAULT_PLANS.keys())
+    paid_sources = all_plan_ids | {"pro7", "pro30", "pro180", "pro_life"}
     filter_map = {
         "": (None, "Все активные PRO"),
         "все": (None, "Все активные PRO"),
@@ -4884,10 +4843,10 @@ def build_pro_list_text(filter_arg=""):
         "навсегда": ({"pro_life"}, "Куплен PRO Навсегда"),
         "life": ({"pro_life"}, "Куплен PRO Навсегда"),
         "pro_life": ({"pro_life"}, "Куплен PRO Навсегда"),
-        "купленные": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
-        "куплено": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
-        "платные": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
-        "paid": ({"pro7", "pro30", "pro180", "pro_life"}, "Все купленные PRO"),
+        "купленные": (paid_sources, "Все купленные PRO"),
+        "куплено": (paid_sources, "Все купленные PRO"),
+        "платные": (paid_sources, "Все купленные PRO"),
+        "paid": (paid_sources, "Все купленные PRO"),
         "промо": ({"promo"}, "PRO по промокоду"),
         "promo": ({"promo"}, "PRO по промокоду"),
         "админ": ({"admin"}, "PRO выдан админом"),
@@ -4935,153 +4894,124 @@ def build_pro_list_text(filter_arg=""):
         "pro30": 0,
         "pro180": 0,
         "pro_life": 0,
+        "custom": 0,
         "ref": 0,
         "promo": 0,
         "admin": 0,
     }
     filtered = []
     for uid, uname, fname, ptier, puntil, raw_src, rcnt in rows:
-        src = raw_src if raw_src in counts else "admin"
-        counts[src] += 1
+        if raw_src in counts:
+            src = raw_src
+            counts[src] += 1
+        elif raw_src in paid_sources:
+            src = raw_src
+            counts["custom"] += 1
+        else:
+            src = "admin"
+            counts["admin"] += 1
         if allowed_sources is None or src in allowed_sources:
             filtered.append((uid, uname, fname, ptier, puntil, src, rcnt))
 
-    paid_total = counts["pro7"] + counts["pro30"] + counts["pro180"] + counts["pro_life"]
-    summary = (
-        f"Всего активных PRO: <b>{len(rows)}</b>\n"
-        f"💳 Куплено (<b>{paid_total}</b>): нед. <b>{counts['pro7']}</b> | мес. <b>{counts['pro30']}</b> | "
-        f"6 мес. <b>{counts['pro180']}</b> | ∞ <b>{counts['pro_life']}</b>\n"
-        f"🤝 За друзей: <b>{counts['ref']}</b> | 🎁 Промо: <b>{counts['promo']}</b> | 👑 Админ: <b>{counts['admin']}</b>"
-    )
-
-    if not filtered:
-        return (
-            f"<b>👑 {html.escape(title_label)} (0)</b>\n\n"
-            f"<blockquote>{summary}</blockquote>\n\n"
-            "По выбранному фильтру пользователей пока нет."
-        )
-
-    max_show = 40
-    lines = []
-    for uid, uname, fname, ptier, puntil, src, rcnt in filtered[:max_show]:
-        tag = f"@{uname}" if uname else (fname or str(uid))
-        until_str = "навсегда" if ptier == 2 else f"до {format_date_from_ts(puntil)}"
-        ref_part = f", реф: {rcnt}" if src == "ref" else ""
-        lines.append(
-            f"• <code>{uid}</code> ({html.escape(tag[:20])}) — "
-            f"<b>{format_pro_source(src, ptier)}</b> ({until_str}{ref_part})"
-        )
-    if len(filtered) > max_show:
-        lines.append(f"<i>… и ещё {len(filtered) - max_show} (уточни фильтр: . про месяц / . про друзья)</i>")
-
-    return (
-        f"<b>👑 {html.escape(title_label)} ({len(filtered)})</b>\n\n"
-        f"<blockquote>{summary}</blockquote>\n\n"
-        + "\n".join(lines)
-        + "\n\n<i>Фильтры: <code>. про друзья</code> | <code>. про неделя</code> | <code>. про месяц</code> | "
-        "<code>. про 6мес</code> | <code>. про навсегда</code> | <code>. про купленные</code> | "
-        "<code>. про промо</code> | <code>. про админ</code></i>"
-    )
-
-
-def _start_admin_restore_mode(message):
-    user_id = message.from_user.id
-    clear_pending_modes(user_id)
-    set_awaiting_restore(user_id)
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
-    bot.reply_to(
-        message,
-        "📥 <b>Восстановление базы данных</b>\n\n"
-        "Отправь следующим сообщением файл бэкапа (<code>.db</code>) как документ.\n"
-        "Перед заменой автоматически сохранится резервная копия текущей БД, "
-        "а после восстановления применятся все миграции.",
-        parse_mode="HTML",
-        reply_markup=markup,
-    )
-
-
+    paid_total = counts["pro7"] + counts["pro30"] + counts["pro180"] + counts["pro_life"] + counts["custom"]
+# ... existing code ...
 @bot.message_handler(commands=["admin"])
 def cmd_admin_slash(message):
-    if is_admin(message.from_user.id):
-        bot.reply_to(message, get_admin_help_text(), parse_mode="HTML")
+    uid = message.from_user.id
+    if is_admin(uid):
+        text, markup = build_staff_panel_view(uid)
+        bot.reply_to(message, f"{text}\n\n{get_admin_help_text()}", parse_mode="HTML", reply_markup=markup)
+    elif is_moderator(uid):
+        text, markup = build_staff_panel_view(uid)
+        bot.reply_to(message, f"{text}\n\n{get_mod_help_text()}", parse_mode="HTML", reply_markup=markup)
 
 
-@bot.message_handler(commands=["backup"])
-def cmd_backup_slash(message):
+@bot.message_handler(commands=["plans"])
+def cmd_plans_slash(message):
     if not is_admin(message.from_user.id):
         return
-    clear_pending_modes(message.from_user.id)
-    status_msg = send_status_safe(message, "💾 Создаю резервную копию БД...")
-    ok, _ = send_db_backup_to_chat(message.chat.id, caption_prefix="💾 Ручной бэкап БД")
-    delete_status_safe(message.chat.id, status_msg)
-    if not ok:
-        bot.reply_to(message, "❌ Не удалось создать или отправить бэкап БД.")
-
-
-@bot.message_handler(commands=["restore"])
-def cmd_restore_slash(message):
-    if not is_admin(message.from_user.id):
-        return
-    _start_admin_restore_mode(message)
-
-
-@bot.message_handler(commands=["model", "models"])
-def cmd_model_slash(message):
-    if not is_admin(message.from_user.id):
-        return
-    clear_pending_modes(message.from_user.id)
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) == 2 and parts[1].strip():
-        arg = parts[1].strip()
-        if arg.lower() in ("сброс", "reset", "default"):
-            saved = set_active_models(DEFAULT_MODELS)
-            bot.reply_to(
-                message,
-                f"✅ Модель сброшена на стандартную: <code>{html.escape(', '.join(saved))}</code>",
-                parse_mode="HTML",
-            )
-            return
-        parsed = parse_models_input(arg)
-        if not parsed:
-            bot.reply_to(
-                message,
-                "⚠️ Некорректное имя модели. Пример: <code>/model gemini-3.5-flash-lite</code>",
-                parse_mode="HTML",
-            )
-            return
-        saved = set_active_models(parsed)
-        bot.reply_to(
-            message,
-            f"✅ Активная модель обновлена:\n<code>{html.escape(', '.join(saved))}</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    text, markup = build_model_manager_view()
+    text, markup = build_plans_admin_view()
     bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
 
 
+@bot.message_handler(commands=["mods"])
+def cmd_mods_slash(message):
+    if not is_admin(message.from_user.id):
+        return
+    text, markup = build_mods_admin_view()
+    bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
+# ... existing code ...
 @bot.message_handler(commands=["stats"])
 def cmd_stats_slash(message):
-    if is_admin(message.from_user.id):
+    if is_staff(message.from_user.id):
         bot.reply_to(message, get_bot_stats_text(), parse_mode="HTML")
 
 
 @bot.message_handler(commands=["pro"])
 def cmd_pro_slash(message):
-    if not is_admin(message.from_user.id):
+    if not is_staff(message.from_user.id):
         return
     parts = (message.text or "").split(maxsplit=1)
     flt = parts[1].strip() if len(parts) > 1 else ""
     bot.reply_to(message, build_pro_list_text(flt), parse_mode="HTML")
 
 
+def _parse_plan_type_token(tok):
+    s = (tok or "").strip().lower()
+    m_sc = re.fullmatch(r"(\d{1,4})(?:скан(?:а|ов)?|scans?|s)", s)
+    if m_sc:
+        val = int(m_sc.group(1))
+        return ("pack", val) if 1 <= val <= 5000 else (None, 0)
+    if s in ("навсегда", "life", "forever", "pro_life"):
+        return "pro_life", 0
+    m_hr = re.fullmatch(r"(\d{1,4})(?:ч|час|часа|часов|h|hr)", s)
+    if m_hr:
+        val = int(m_hr.group(1))
+        return ("pro_hours", val) if 1 <= val <= 8760 else (None, 0)
+    m_dy = re.fullmatch(r"(\d{1,4})(?:д|дн|дня|дней|d|day|days|pro|про)", s)
+    if m_dy:
+        val = int(m_dy.group(1))
+        if 1 <= val <= 3650:
+            return ("pro7" if val == 7 else "pro_days"), val
+    m_wk = re.fullmatch(r"(\d{1,3})(?:н|нед|недели|недель|w)", s)
+    if m_wk:
+        val = int(m_wk.group(1)) * 7
+        return ("pro7" if val == 7 else "pro_days"), val
+    m_mo = re.fullmatch(r"(\d{1,2})(?:мес|месяц|месяца|месяцев|mo)", s)
+    if m_mo:
+        val = int(m_mo.group(1)) * 30
+        return "pro_days", val
+    return None, 0
+
+
+def _build_promos_list_text():
+    rows = list_promocodes_db(limit=25)
+    if not rows:
+        return (
+            "🎁 Промокодов пока нет.\n"
+            "Создать: <code>. создать промокод 15% ADONIS 50 24ч</code>\n"
+            "Или на время PRO: <code>. создать промокод 12ч VIP12 20 24ч</code>"
+        )
+    now = int(time.time())
+    lines = []
+    for code, ptype, val, max_u, used_c, exp_at, is_act, extra_data in rows:
+        expired = bool(exp_at > 0 and now >= exp_at)
+        exhausted = bool(max_u > 0 and used_c >= max_u)
+        icon = "✅" if (is_act and not expired and not exhausted) else "⛔"
+        lim_str = f"{used_c}/{max_u}" if max_u > 0 else f"{used_c}/∞"
+        time_str = format_time_left(exp_at)
+        lines.append(
+            f"{icon} <code>{html.escape(code)}</code> — {format_promo_reward(ptype, val, extra_data)} "
+            f"| {lim_str} | {time_str}"
+        )
+    return "<b>🎁 Промокоды</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
 @bot.message_handler(
     func=lambda m: bool(
         m.text
         and m.text.lstrip().startswith(".")
-        and is_admin(m.from_user.id)
+        and is_staff(m.from_user.id)
         and not is_awaiting_broadcast(m.from_user.id)
         and not is_awaiting_model(m.from_user.id)
         and not is_awaiting_promo(m.from_user.id)
@@ -5090,14 +5020,23 @@ def cmd_pro_slash(message):
 )
 def handle_admin_dot_commands(message):
     user_id = message.from_user.id
+    owner = is_admin(user_id)
     body = re.sub(r"\s+", " ", message.text.lstrip()[1:].strip())
     low = body.lower()
 
-    if low in ("админ", "admin", "помощь", "help"):
-        bot.reply_to(message, get_admin_help_text(), parse_mode="HTML")
+    if low in ("админ", "admin", "помощь", "help", "модер"):
+        bot.reply_to(message, get_admin_help_text() if owner else get_mod_help_text(), parse_mode="HTML")
+        return
+
+    if low in ("панель", "panel"):
+        text, markup = build_staff_panel_view(user_id)
+        bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
         return
 
     if low in ("бэкап", "бекап", "бэкап бд", "бекап бд", "backup"):
+        if not owner:
+            bot.reply_to(message, "⛔ Команда доступна только владельцу.")
+            return
         clear_pending_modes(user_id)
         status_msg = send_status_safe(message, "💾 Создаю резервную копию БД...")
         ok, _ = send_db_backup_to_chat(message.chat.id, caption_prefix="💾 Ручной бэкап БД")
@@ -5107,187 +5046,258 @@ def handle_admin_dot_commands(message):
         return
 
     if low in ("восстановить", "восстановить бд", "restore"):
+        if not owner:
+            bot.reply_to(message, "⛔ Команда доступна только владельцу.")
+            return
         _start_admin_restore_mode(message)
+        return
+
+    # --- Управление тарифами (только владелец) ---
+    if low in ("тарифы", "plans"):
+        if not owner:
+            bot.reply_to(message, "⛔ Управление тарифами доступно только владельцу.")
+            return
+        text, markup = build_plans_admin_view()
+        bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if low in ("сбросить тарифы", "reset plans"):
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        reset_plans_to_default_db()
+        text, markup = build_plans_admin_view()
+        bot.reply_to(message, f"✅ Тарифы сброшены на стандартные.\n\n{text}", parse_mode="HTML", reply_markup=markup)
+        return
+
+    m_add_plan = re.match(r"^(?:добавить|создать)\s+тариф\s+(.+)$", body, flags=re.IGNORECASE)
+    if m_add_plan:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        parts = m_add_plan.group(1).strip().split()
+        if len(parts) < 5:
+            bot.reply_to(
+                message,
+                "⚠️ Формат: <code>. добавить тариф id тип зв руб Название [лимит/д]</code>\n"
+                "Примеры:\n"
+                "• <code>. добавить тариф pack30 30сканов 180 350 🚀 30 сканов</code>\n"
+                "• <code>. добавить тариф pro14 14д 220 400 ⚡ PRO 14 дней 12/д</code>\n"
+                "• <code>. добавить тариф pro12h 12ч 60 120 ⏱ PRO 12 часов 8/д</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        pid_raw, type_tok, stars_tok, rub_tok = parts[0], parts[1], parts[2], parts[3]
+        if not stars_tok.isdigit() or not rub_tok.isdigit():
+            bot.reply_to(message, "⚠️ Цена в звёздах и рублях должна быть целым числом.")
+            return
+        ptype, pamount = _parse_plan_type_token(type_tok)
+        if not ptype:
+            bot.reply_to(
+                message,
+                "⚠️ Некорректный тип тарифа. Укажи: <code>5сканов</code>, <code>12ч</code>, <code>7д</code>, <code>30д</code> или <code>навсегда</code>.",
+                parse_mode="HTML",
+            )
+            return
+
+        title_tokens = list(parts[4:])
+        daily_lim = 0
+        if title_tokens:
+            m_dl = re.fullmatch(r"(?:лимит=)?(\d{1,3})(?:/д|вдень|/день)?", title_tokens[-1].lower())
+            if m_dl and ptype != "pack" and len(title_tokens) >= 2:
+                daily_lim = int(m_dl.group(1))
+                title_tokens.pop()
+        title_str = " ".join(title_tokens).strip()
+        if not title_str:
+            bot.reply_to(message, "⚠️ Укажи название тарифа.")
+            return
+
+        try:
+            saved_id = upsert_plan_db(
+                pid_raw,
+                title_str,
+                int(stars_tok),
+                int(rub_tok),
+                ptype,
+                amount=pamount,
+                daily_limit=daily_lim,
+            )
+        except Exception as err:
+            bot.reply_to(message, f"⚠️ Ошибка создания тарифа: {html.escape(str(err))}", parse_mode="HTML")
+            return
+
+        bot.reply_to(
+            message,
+            f"✅ Тариф <code>{html.escape(saved_id)}</code> (<b>{html.escape(title_str)}</b>) "
+            f"сохранён: <b>{stars_tok} ⭐ / {rub_tok} ₽</b> и уже доступен в /buy!",
+            parse_mode="HTML",
+        )
+        return
+
+    m_price = re.match(
+        r"^(?:цена|изменить\s+тариф)\s+(\S+)\s+(\d+)\s+(\d+)(?:\s+(.+))?$",
+        body,
+        flags=re.IGNORECASE,
+    )
+    if m_price:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        pid = m_price.group(1).strip().lower()
+        new_st = int(m_price.group(2))
+        new_rb = int(m_price.group(3))
+        new_title = (m_price.group(4) or "").strip() or None
+        if update_plan_prices_db(pid, stars=new_st, rub=new_rb, title=new_title):
+            p = get_plan_any(pid)
+            bot.reply_to(
+                message,
+                f"✅ Тариф <code>{html.escape(pid)}</code> (<b>{html.escape(p['title'])}</b>) обновлён: "
+                f"<b>{p['stars']} ⭐ / {p['rub']} ₽</b>.",
+                parse_mode="HTML",
+            )
+        else:
+            bot.reply_to(message, f"⚠️ Тариф <code>{html.escape(pid)}</code> не найден. См. <code>. тарифы</code>.", parse_mode="HTML")
+        return
+
+    m_toggle_plan = re.match(r"^тариф\s+(вкл|выкл)\s+(\S+)$", body, flags=re.IGNORECASE)
+    if m_toggle_plan:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        act = m_toggle_plan.group(1).lower() == "вкл"
+        pid = m_toggle_plan.group(2).strip().lower()
+        if toggle_plan_active_db(pid, act):
+            bot.reply_to(
+                message,
+                f"{'✅ Тариф показан в /buy' if act else '🙈 Тариф скрыт из /buy'}: <code>{html.escape(pid)}</code>.",
+                parse_mode="HTML",
+            )
+        else:
+            bot.reply_to(message, f"⚠️ Тариф <code>{html.escape(pid)}</code> не найден.", parse_mode="HTML")
+        return
+
+    m_del_plan = re.match(r"^удалить\s+тариф\s+(\S+)$", body, flags=re.IGNORECASE)
+    if m_del_plan:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        pid = m_del_plan.group(1).strip().lower()
+        if delete_plan_db(pid):
+            bot.reply_to(message, f"🗑 Тариф <code>{html.escape(pid)}</code> удалён.", parse_mode="HTML")
+        else:
+            bot.reply_to(message, f"⚠️ Тариф <code>{html.escape(pid)}</code> не найден.", parse_mode="HTML")
+        return
+
+    # --- Управление модераторами (только владелец) ---
+    if low in ("модераторы", "модеры", "mods"):
+        if not owner:
+            bot.reply_to(message, "⛔ Управление модераторами доступно только владельцу.")
+            return
+        text, markup = build_mods_admin_view()
+        bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    m_add_mod = re.match(
+        r"^(?:(?:добавить|назначить)\s+модератора|модер\s*\+)\s+(\S+)$",
+        body,
+        flags=re.IGNORECASE,
+    )
+    if m_add_mod:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        target_id = resolve_target_user(m_add_mod.group(1))
+        if not target_id:
+            bot.reply_to(message, "⚠️ Пользователь не найден в базе. Укажи числовой ID или попроси его написать /start.")
+            return
+        if is_admin(target_id):
+            bot.reply_to(message, "👑 Этот пользователь уже является владельцем бота.")
+            return
+        add_moderator_db(target_id, added_by=user_id)
+        setup_bot_commands()
+        bot.reply_to(message, f"✅ Пользователь <code>{target_id}</code> назначен <b>модератором</b>.", parse_mode="HTML")
+        try:
+            bot.send_message(
+                target_id,
+                "🛡 Тебе выданы права <b>модератора</b> в Adonis PSL!\n"
+                "Напиши <code>. админ</code> или открой «Панель модератора» в /start.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        return
+
+    m_del_mod = re.match(
+        r"^(?:(?:снять|удалить)\s+модератора|модер\s*\-)\s+(\S+)$",
+        body,
+        flags=re.IGNORECASE,
+    )
+    if m_del_mod:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        target_id = resolve_target_user(m_del_mod.group(1))
+        if not target_id:
+            bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
+            return
+        if remove_moderator_db(target_id):
+            setup_bot_commands()
+            bot.reply_to(message, f"❌ Права модератора сняты с <code>{target_id}</code>.", parse_mode="HTML")
+        else:
+            bot.reply_to(message, f"ℹ️ <code>{target_id}</code> не является модератором.", parse_mode="HTML")
         return
 
     if low in ("стата", "статистика", "stats"):
         bot.reply_to(message, get_bot_stats_text(), parse_mode="HTML")
         return
-
-    m_users = re.match(r"^(?:юзеры|пользователи|users)(?:\s+(\d+))?$", body, flags=re.IGNORECASE)
-    if m_users:
-        lim = max(1, min(30, int(m_users.group(1)))) if m_users.group(1) else 15
-        now = int(time.time())
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                SELECT user_id, COALESCE(username, ''), COALESCE(first_name, ''),
-                       COALESCE(free_limit, 0), COALESCE(pro_tier, 0),
-                       COALESCE(pro_until, 0), LOWER(COALESCE(pro_source, '')),
-                       COALESCE(scans_count, 0), COALESCE(best_score, 0.0)
-                FROM users
-                ORDER BY created_at DESC, user_id DESC
-                LIMIT ?
-                """,
-                (lim,),
-            )
-            rows = c.fetchall()
-        if not rows:
-            bot.reply_to(message, "Пользователей пока нет.")
-            return
-        lines = []
-        for uid, uname, fname, flim, ptier, puntil, psrc, scnt, bscore in rows:
-            tag = f"@{uname}" if uname else (fname or str(uid))
-            is_active_pro = ptier == 2 or (ptier in (1, 3) and puntil > now)
-            if is_active_pro:
-                tier_icon = "💎" if ptier == 2 else ("👑" if ptier == 1 else "✨")
-                src_badge = f"[{_PRO_SHORT_TAG.get(psrc, 'PRO')}] "
-            else:
-                tier_icon = "⚡"
-                src_badge = ""
-            score_part = f" | max {bscore:.1f}" if bscore > 0 else ""
-            lines.append(
-                f"{tier_icon} {src_badge}<code>{uid}</code> ({html.escape(tag[:20])}) — "
-                f"баланс: <b>{flim}</b> | сканов: <b>{scnt}</b>{score_part}"
-            )
-        bot.reply_to(
-            message,
-            f"<b>👥 Последние {len(rows)} пользователей</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>",
-            parse_mode="HTML",
-        )
-        return
-
-    m_pro_list = re.match(r"^(?:про|премиумы|pro)(?:\s+(\S+))?$", body, flags=re.IGNORECASE)
-    if m_pro_list:
-        flt = (m_pro_list.group(1) or "").strip()
-        bot.reply_to(message, build_pro_list_text(flt), parse_mode="HTML")
-        return
-
+# ... existing code ...
     m_give_all = re.match(
         r"^выдать\s+всем(?:\s+(?:сканы|сканов|рейты|рейтов))?\s+(\d+)$",
         body,
         flags=re.IGNORECASE,
     )
     if m_give_all:
-        amount = int(m_give_all.group(1))
-        if amount <= 0 or amount > 1000:
-            bot.reply_to(message, "⚠️ Укажи число от 1 до 1000.")
+        if not owner:
+            bot.reply_to(message, "⛔ Массовые операции доступны только владельцу.")
             return
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE users SET free_limit = free_limit + ? WHERE COALESCE(is_banned, 0) = 0",
-                (amount,),
-            )
-            affected = c.rowcount
-        bot.reply_to(
-            message,
-            f"✅ Выдано <b>+{amount} сканов</b> всем активным пользователям (затронуто: <b>{affected}</b>).",
-            parse_mode="HTML",
-        )
-        return
-
+        amount = int(m_give_all.group(1))
+# ... existing code ...
     m_take_all = re.match(
         r"^(?:забрать\s+у\s+всех|списать\s+у\s+всех)(?:\s+(?:сканы|сканов|рейты|рейтов))?\s+(\S+)$",
         body,
         flags=re.IGNORECASE,
     )
     if m_take_all:
+        if not owner:
+            bot.reply_to(message, "⛔ Массовые операции доступны только владельцу.")
+            return
         arg = m_take_all.group(1).lower()
-        if arg in ("все", "всё", "all", "0"):
-            with db_conn() as conn:
-                c = conn.cursor()
-                c.execute("UPDATE users SET free_limit = 0 WHERE free_limit > 0")
-                affected = c.rowcount
-            bot.reply_to(
-                message,
-                f"🗑 Все сканы (free_limit) обнулены у <b>{affected}</b> пользователей.",
-                parse_mode="HTML",
-            )
-            return
-        if not arg.isdigit() or int(arg) <= 0:
-            bot.reply_to(
-                message,
-                "⚠️ Укажи число (> 0) или слово <code>все</code>. Пример: <code>. забрать у всех 1</code>",
-                parse_mode="HTML",
-            )
-            return
-        amount = int(arg)
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                "UPDATE users SET free_limit = MAX(0, free_limit - ?) WHERE free_limit > 0",
-                (amount,),
-            )
-            affected = c.rowcount
-        bot.reply_to(
-            message,
-            f"✅ Списано до <b>-{amount} сканов</b> у всех пользователей с балансом (затронуто: <b>{affected}</b>).",
-            parse_mode="HTML",
-        )
-        return
-
+# ... existing code ...
     if low in ("забрать стартовый", "снять стартовый"):
+        if not owner:
+            bot.reply_to(message, "⛔ Массовые операции доступны только владельцу.")
+            return
         with db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                UPDATE users
-                SET free_limit = MAX(0, free_limit - 1)
-                WHERE free_limit > 0
-                  AND COALESCE(scans_count, 0) = 0
-                  AND COALESCE(pro_tier, 0) = 0
-                  AND COALESCE(channel_bonus_claimed, 0) = 0
-                  AND COALESCE(referrals_count, 0) = 0
-                """
-            )
-            affected = c.rowcount
-        bot.reply_to(
-            message,
-            f"✅ Неиспользованный стартовый скан списан у <b>{affected}</b> новичков "
-            "(подписчики ТГК, реферальные и купленные сканы не затронуты).",
-            parse_mode="HTML",
-        )
-        return
-
+# ... existing code ...
     if low in ("очистить кэш", "кэш", "clear_cache"):
+        if not owner:
+            bot.reply_to(message, "⛔ Очистка кэша доступна только владельцу.")
+            return
         with db_conn() as conn:
             conn.cursor().execute("DELETE FROM photo_cache")
         bot.reply_to(message, "✅ Кэш фото очищен.")
         return
 
     if low in ("промокоды", "промо", "promos"):
-        rows = list_promocodes_db(limit=25)
-        if not rows:
-            bot.reply_to(
-                message,
-                "🎁 Промокодов пока нет.\n"
-                "Создать: <code>. создать промокод 10% ADONIS 50 24ч</code>",
-                parse_mode="HTML",
-            )
-            return
-        now = int(time.time())
-        lines = []
-        for code, ptype, val, max_u, used_c, exp_at, is_act in rows:
-            expired = bool(exp_at > 0 and now >= exp_at)
-            exhausted = bool(max_u > 0 and used_c >= max_u)
-            icon = "✅" if (is_act and not expired and not exhausted) else "⛔"
-            lim_str = f"{used_c}/{max_u}" if max_u > 0 else f"{used_c}/∞"
-            time_str = format_time_left(exp_at)
-            lines.append(
-                f"{icon} <code>{html.escape(code)}</code> — {format_promo_reward(ptype, val)} "
-                f"| {lim_str} | {time_str}"
-            )
-        bot.reply_to(
-            message,
-            "<b>🎁 Промокоды</b>\n\n<blockquote>" + "\n".join(lines) + "</blockquote>",
-            parse_mode="HTML",
-        )
+        bot.reply_to(message, _build_promos_list_text(), parse_mode="HTML")
         return
 
     m_del_promo = re.match(r"^(?:удалить|отключить)\s+промокод\s+(\S+)$", body, flags=re.IGNORECASE)
     if m_del_promo:
+        if not owner:
+            bot.reply_to(message, "⛔ Управление промокодами доступно только владельцу.")
+            return
         code = m_del_promo.group(1).strip().upper()
         if deactivate_promocode_db(code):
             bot.reply_to(message, f"🗑 Промокод <code>{html.escape(code)}</code> отключён.", parse_mode="HTML")
@@ -5295,26 +5305,55 @@ def handle_admin_dot_commands(message):
             bot.reply_to(message, f"⚠️ Промокод <code>{html.escape(code)}</code> не найден.", parse_mode="HTML")
         return
 
+    m_give_promo = re.match(r"^выдать\s+промокод\s+(\S+)\s+(\S+)$", body, flags=re.IGNORECASE)
+    if m_give_promo:
+        if not owner:
+            bot.reply_to(message, "⛔ Доступно только владельцу.")
+            return
+        target_id = resolve_target_user(m_give_promo.group(1))
+        code = m_give_promo.group(2).strip().upper()
+        if not target_id:
+            bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
+            return
+        ok, _, res_msg = activate_promocode_for_user(target_id, code)
+        if not ok:
+            bot.reply_to(message, f"⚠️ Не удалось активировать: {res_msg}", parse_mode="HTML")
+            return
+        bot.reply_to(message, f"✅ Промокод <code>{html.escape(code)}</code> активирован юзеру <code>{target_id}</code>.", parse_mode="HTML")
+        try:
+            bot.send_message(target_id, res_msg, parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
     m_new_promo = re.match(r"^создать\s+промокод\s+(.+)$", body, flags=re.IGNORECASE)
     if m_new_promo:
+        if not owner:
+            bot.reply_to(message, "⛔ Создание промокодов доступно только владельцу.")
+            return
         tokens = m_new_promo.group(1).strip().split()
         if len(tokens) < 2:
             bot.reply_to(
                 message,
-                "⚠️ Формат: <code>. создать промокод 10% ADONIS [лимит] [время]</code>\n"
+                "⚠️ Формат: <code>. создать промокод НАГРАДА КОД [лимит] [срок]</code>\n"
                 "Примеры:\n"
-                "• <code>. создать промокод 10% ADONIS 50 24ч</code>\n"
-                "• <code>. создать промокод 2скана START 100 7д</code>\n"
-                "• <code>. создать промокод 3pro VIP 20</code>",
+                "• <code>. создать промокод 15% ADONIS 50 24ч</code> (скидка)\n"
+                "• <code>. создать промокод 3скана START 100 7д</code> (сканы)\n"
+                "• <code>. создать промокод 2ч TRYPRO 30 24ч</code> (PRO на 2 часа)\n"
+                "• <code>. создать промокод 7д WEEKPRO 10</code> (PRO на 7 дней)\n"
+                "• <code>. создать промокод навсегда KING 1</code> (PRO Навсегда)\n"
+                "• <code>. создать промокод тариф:pro7 GIFT7 5</code> (любой тариф)",
                 parse_mode="HTML",
             )
             return
 
-        ptype, pval = parse_promo_reward_token(tokens[0])
+        ptype, pval, extra_data = parse_promo_reward_token(tokens[0])
         if not ptype:
             bot.reply_to(
                 message,
-                "⚠️ Некорректная награда. Укажи: <code>10%</code> (1–90%), <code>2скана</code> или <code>3pro</code>.",
+                "⚠️ Некорректная награда.\n"
+                "Доступно: <code>15%</code>, <code>5сканов</code>, <code>30м</code>, <code>2ч</code>, "
+                "<code>3д</code>, <code>1нед</code>, <code>2мес</code>, <code>навсегда</code>, <code>тариф:pro7</code>.",
                 parse_mode="HTML",
             )
             return
@@ -5341,12 +5380,14 @@ def handle_admin_dot_commands(message):
             bot.reply_to(
                 message,
                 f"⚠️ Не понял параметр <code>{html.escape(extra)}</code>.\n"
-                "Лимит — число (например <code>50</code>), время — <code>30м</code>, <code>24ч</code> или <code>7д</code>.",
+                "Лимит — число (например <code>50</code>), срок — <code>30м</code>, <code>24ч</code>, <code>7д</code> или <code>1мес</code>.",
                 parse_mode="HTML",
             )
             return
 
-        expires_at = create_promocode_db(code, ptype, pval, max_uses=max_uses, duration_sec=duration_sec)
+        expires_at = create_promocode_db(
+            code, ptype, pval, max_uses=max_uses, duration_sec=duration_sec, extra_data=extra_data
+        )
         uname = get_bot_username()
         link_line = (
             f"\nСсылка автоактивации:\n<code>https://t.me/{uname}?start=promo_{code}</code>"
@@ -5359,9 +5400,9 @@ def handle_admin_dot_commands(message):
             message,
             f"✅ <b>Промокод создан!</b>\n\n"
             f"<blockquote>Код: <code>{html.escape(code)}</code>\n"
-            f"Награда: <b>{format_promo_reward(ptype, pval)}</b>\n"
+            f"Награда: <b>{format_promo_reward(ptype, pval, extra_data)}</b>\n"
             f"Лимит: <b>{lim_txt}</b>\n"
-            f"Срок: <b>{exp_txt}</b></blockquote>"
+            f"Срок жизни: <b>{exp_txt}</b></blockquote>"
             f"{link_line}",
             parse_mode="HTML",
         )
@@ -5369,52 +5410,17 @@ def handle_admin_dot_commands(message):
 
     m_model = re.match(r"^(?:модель|модели|model|models)(?:\s+(.+))?$", body, flags=re.IGNORECASE)
     if m_model:
+        if not owner:
+            bot.reply_to(message, "⛔ Смена модели доступна только владельцу.")
+            return
         clear_pending_modes(user_id)
-        arg = (m_model.group(1) or "").strip()
-        if not arg:
-            text, markup = build_model_manager_view()
-            bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
-            return
-        if arg.lower() in ("сброс", "reset", "default"):
-            saved = set_active_models(DEFAULT_MODELS)
-            bot.reply_to(
-                message,
-                f"✅ Модель сброшена на стандартную: <code>{html.escape(', '.join(saved))}</code>",
-                parse_mode="HTML",
-            )
-            return
-        parsed = parse_models_input(arg)
-        if not parsed:
-            bot.reply_to(
-                message,
-                "⚠️ Некорректное название модели. Пример: <code>. модель gemini-3.5-flash-lite</code>",
-                parse_mode="HTML",
-            )
-            return
-        saved = set_active_models(parsed)
-        bot.reply_to(
-            message,
-            f"✅ Активная модель обновлена и сохранена:\n<code>{html.escape(', '.join(saved))}</code>",
-            parse_mode="HTML",
-        )
-        return
-
+# ... existing code ...
     if low == "рассылка":
+        if not owner:
+            bot.reply_to(message, "⛔ Рассылка доступна только владельцу.")
+            return
         clear_pending_modes(user_id)
-        with _broadcast_lock:
-            _broadcast_state[user_id] = {"step": "await_content"}
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="bc_cancel"))
-        bot.reply_to(
-            message,
-            "📢 <b>Режим рассылки</b>\n\n"
-            "Отправь следующим сообщением <b>текст</b> или <b>фото с подписью</b>. "
-            "Я покажу предпросмотр с кнопкой подтверждения перед отправкой.",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return
-
+# ... existing code ...
     m_grant = re.match(r"^выдать\s+премиум\s+(\S+)(?:\s+(\S+))?$", body, flags=re.IGNORECASE)
     if m_grant:
         target_id = resolve_target_user(m_grant.group(1))
@@ -5425,9 +5431,12 @@ def handle_admin_dot_commands(message):
         ensure_user(target_id)
 
         if dur_raw in ("навсегда", "0", "life", "forever"):
+            if not owner:
+                bot.reply_to(message, "⛔ Выдавать PRO Навсегда может только владелец.")
+                return
             with db_conn() as conn:
                 conn.cursor().execute(
-                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'admin' WHERE user_id = ?",
+                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'admin', pro_daily_limit = 0 WHERE user_id = ?",
                     (target_id,),
                 )
             bot.reply_to(message, f"✅ Выдан <b>PRO Навсегда</b> для <code>{target_id}</code>.", parse_mode="HTML")
@@ -5437,48 +5446,45 @@ def handle_admin_dot_commands(message):
                 pass
             return
 
-        if not dur_raw.isdigit() or int(dur_raw) <= 0:
-            bot.reply_to(message, "⚠️ Укажи число дней (> 0) или слово <code>навсегда</code>.", parse_mode="HTML")
+        if dur_raw.isdigit() and int(dur_raw) > 0:
+            dur_sec = int(dur_raw) * 86400
+        else:
+            dur_sec = parse_promo_duration_token(dur_raw)
+
+        if not dur_sec:
+            bot.reply_to(
+                message,
+                "⚠️ Укажи срок (<code>30м</code>, <code>12ч</code>, <code>7</code>, <code>30д</code>) или <code>навсегда</code>.",
+                parse_mode="HTML",
+            )
             return
 
-        days = int(dur_raw)
-        now = int(time.time())
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0), LOWER(COALESCE(pro_source, '')) FROM users WHERE user_id = ?",
-                (target_id,),
+        if not owner and dur_sec > 30 * 86400:
+            bot.reply_to(message, "⛔ Модератор может выдавать PRO не более чем на 30 дней.")
+            return
+
+        target_tier = 3 if dur_sec == PRO7_DAYS * 86400 else 1
+        ok_gr, until_ts = grant_pro_seconds_to_user(target_id, dur_sec, source="admin", tier=target_tier)
+        if not ok_gr:
+            bot.reply_to(
+                message,
+                f"ℹ️ У <code>{target_id}</code> уже активен <b>PRO Навсегда</b>. "
+                "Чтобы снять его, используй <code>. забрать премиум</code>.",
+                parse_mode="HTML",
             )
-            row = c.fetchone()
-            cur_tier = row[0] if row else 0
-            cur_until = row[1] if row else 0
-            cur_source = row[2] if row else ""
-            if cur_tier == 2:
-                bot.reply_to(
-                    message,
-                    f"ℹ️ У <code>{target_id}</code> уже активен <b>PRO Навсегда</b>. "
-                    "Чтобы снять его, используй <code>. забрать премиум</code>.",
-                    parse_mode="HTML",
-                )
-                return
-            base = max(now, cur_until) if cur_tier in (1, 3) else now
-            until_ts = base + days * 86400
-            new_tier = 3 if (days == PRO7_DAYS and cur_tier != 1) else 1
-            keep_paid = cur_tier in (1, 3) and cur_until > now and cur_source in ("pro7", "pro30", "pro180")
-            new_source = cur_source if keep_paid else "admin"
-            c.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = ?, pro_until = ?, pro_source = ? WHERE user_id = ?",
-                (new_tier, until_ts, new_source, target_id),
-            )
+            return
+
+        dur_label = format_duration_human(dur_sec)
+        until_fmt = format_datetime_from_ts(until_ts)
         bot.reply_to(
             message,
-            f"✅ Выдан <b>PRO на {days} дн.</b> (до {format_date_from_ts(until_ts)}) для <code>{target_id}</code>.",
+            f"✅ Выдан <b>PRO на {dur_label}</b> (до {until_fmt}) для <code>{target_id}</code>.",
             parse_mode="HTML",
         )
         try:
             bot.send_message(
                 target_id,
-                f"👑 Тебе активирован <b>PRO на {days} дн.</b> (до {format_date_from_ts(until_ts)})!",
+                f"👑 Тебе активирован <b>PRO на {dur_label}</b> (до {until_fmt})!",
                 parse_mode="HTML",
             )
         except Exception:
@@ -5491,76 +5497,18 @@ def handle_admin_dot_commands(message):
         if not target_id:
             bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
             return
+        if not owner and is_staff(target_id):
+            bot.reply_to(message, "⛔ Нельзя снимать PRO у администрации.")
+            return
         ensure_user(target_id)
         with db_conn() as conn:
             conn.cursor().execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '' WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0 WHERE user_id = ?",
                 (target_id,),
             )
         bot.reply_to(message, f"❌ PRO снят у <code>{target_id}</code>.", parse_mode="HTML")
         return
-
-    m_scans = re.match(r"^выдать\s+сканы\s+(\S+)\s+(\d+)$", body, flags=re.IGNORECASE)
-    if m_scans:
-        target_id = resolve_target_user(m_scans.group(1))
-        amount = int(m_scans.group(2))
-        if not target_id:
-            bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
-            return
-        if amount <= 0:
-            bot.reply_to(message, "⚠️ Количество сканов должно быть больше 0.")
-            return
-        ensure_user(target_id)
-        with db_conn() as conn:
-            conn.cursor().execute(
-                "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
-                (amount, target_id),
-            )
-        bot.reply_to(message, f"✅ Начислено <b>+{amount} сканов</b> юзеру <code>{target_id}</code>.", parse_mode="HTML")
-        try:
-            bot.send_message(target_id, f"⚡ Тебе начислено <b>+{amount} сканов</b> на баланс!", parse_mode="HTML")
-        except Exception:
-            pass
-        return
-
-    m_take_user = re.match(
-        r"^забрать\s+(?:сканы|рейты)\s+(\S+)\s+(\S+)$",
-        body,
-        flags=re.IGNORECASE,
-    )
-    if m_take_user:
-        target_id = resolve_target_user(m_take_user.group(1))
-        arg = m_take_user.group(2).lower()
-        if not target_id:
-            bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
-            return
-        ensure_user(target_id)
-        if arg in ("все", "всё", "all", "0"):
-            with db_conn() as conn:
-                conn.cursor().execute("UPDATE users SET free_limit = 0 WHERE user_id = ?", (target_id,))
-            bot.reply_to(message, f"🗑 Все сканы обнулены у <code>{target_id}</code>.", parse_mode="HTML")
-            return
-        if not arg.isdigit() or int(arg) <= 0:
-            bot.reply_to(message, "⚠️ Укажи число (> 0) или <code>все</code>.", parse_mode="HTML")
-            return
-        amount = int(arg)
-        with db_conn() as conn:
-            conn.cursor().execute(
-                "UPDATE users SET free_limit = MAX(0, free_limit - ?) WHERE user_id = ?",
-                (amount, target_id),
-            )
-        bot.reply_to(message, f"✅ Списано до <b>-{amount} сканов</b> у <code>{target_id}</code>.", parse_mode="HTML")
-        return
-
-    m_info = re.match(r"^инфо\s+(\S+)$", body, flags=re.IGNORECASE)
-    if m_info:
-        target_id = resolve_target_user(m_info.group(1))
-        if not target_id:
-            bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
-            return
-        bot.reply_to(message, build_user_dossier_text(target_id), parse_mode="HTML")
-        return
-
+# ... existing code ...
     m_ban = re.match(r"^(бан|разбан)\s+(\S+)$", body, flags=re.IGNORECASE)
     if m_ban:
         action = m_ban.group(1).lower()
@@ -5568,339 +5516,10 @@ def handle_admin_dot_commands(message):
         if not target_id:
             bot.reply_to(message, "⚠️ Пользователь не найден в базе.")
             return
-        if is_admin(target_id):
-            bot.reply_to(message, "⚠️ Нельзя забанить администратора.")
+        if is_admin(target_id) or (not owner and is_moderator(target_id)):
+            bot.reply_to(message, "⚠️ Нельзя забанить администратора или модератора.")
             return
-        ensure_user(target_id)
-        ban_val = 1 if action == "бан" else 0
-        with db_conn() as conn:
-            conn.cursor().execute("UPDATE users SET is_banned = ? WHERE user_id = ?", (ban_val, target_id))
-        msg = f"⛔ Пользователь <code>{target_id}</code> забанен." if ban_val else f"✅ Пользователь <code>{target_id}</code> разбанен."
-        bot.reply_to(message, msg, parse_mode="HTML")
-        return
-
-    bot.reply_to(message, "⚠️ Неизвестная команда. Напиши <code>. админ</code> для списка.", parse_mode="HTML")
-
-
-def _prepare_broadcast_preview(message):
-    user_id = message.from_user.id
-    with _broadcast_lock:
-        state = _broadcast_state.get(user_id)
-    if not state or state.get("step") != "await_content":
-        return False
-
-    if message.content_type == "photo":
-        payload = {
-            "step": "ready",
-            "type": "photo",
-            "file_id": message.photo[-1].file_id,
-            "caption": message.caption or "",
-        }
-    elif message.content_type == "text":
-        payload = {
-            "step": "ready",
-            "type": "text",
-            "text": message.text,
-        }
-    else:
-        bot.reply_to(message, "⚠️ Для рассылки отправь текст или фото с подписью.")
-        return True
-
-    with _broadcast_lock:
-        _broadcast_state[user_id] = payload
-
-    with db_conn() as conn:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0")
-        total_targets = c.fetchone()[0]
-
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton(f"✅ Отправить ({total_targets})", callback_data="bc_send"),
-        InlineKeyboardButton("❌ Отмена", callback_data="bc_cancel"),
-    )
-
-    bot.send_message(message.chat.id, "👁 <b>Предпросмотр рассылки:</b>", parse_mode="HTML")
-    if payload["type"] == "photo":
-        bot.send_photo(message.chat.id, payload["file_id"], caption=payload["caption"], reply_markup=markup)
-    else:
-        bot.send_message(message.chat.id, payload["text"], reply_markup=markup)
-    return True
-
-
-def _send_broadcast_item(uid, payload):
-    if payload["type"] == "photo":
-        bot.send_photo(uid, payload["file_id"], caption=payload["caption"])
-    else:
-        bot.send_message(uid, payload["text"])
-
-
-def _run_broadcast_worker(admin_chat_id, payload):
-    with db_conn() as conn:
-        c = conn.cursor()
-        c.execute("SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0")
-        user_ids = [row[0] for row in c.fetchall()]
-
-    ok_cnt, fail_cnt = 0, 0
-    for uid in user_ids:
-        sent = False
-        for attempt in range(2):
-            try:
-                _send_broadcast_item(uid, payload)
-                sent = True
-                break
-            except telebot.apihelper.ApiTelegramException as api_err:
-                if getattr(api_err, "error_code", None) == 429 and attempt == 0:
-                    retry_after = 3
-                    try:
-                        retry_after = int((api_err.result_json or {}).get("parameters", {}).get("retry_after", 3))
-                    except Exception:
-                        retry_after = 3
-                    time.sleep(min(max(1, retry_after), 60) + 0.5)
-                    continue
-                break
-            except Exception:
-                break
-        if sent:
-            ok_cnt += 1
-        else:
-            fail_cnt += 1
-        time.sleep(0.05)
-
-    try:
-        bot.send_message(
-            admin_chat_id,
-            f"📢 <b>Рассылка завершена!</b>\n"
-            f"Доставлено: <b>{ok_cnt}</b> | Ошибок/блок: <b>{fail_cnt}</b>",
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
-
-
-@bot.message_handler(
-    func=lambda m: is_admin(m.from_user.id) and is_awaiting_broadcast(m.from_user.id),
-    content_types=["text", "photo"],
-)
-def handle_admin_broadcast_input(message):
-    _prepare_broadcast_preview(message)
-
-
-@bot.message_handler(
-    func=lambda m: is_admin(m.from_user.id) and is_awaiting_model(m.from_user.id),
-    content_types=["text"],
-)
-def handle_admin_model_input(message):
-    user_id = message.from_user.id
-    parsed = parse_models_input(message.text)
-    if not parsed:
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="model_cancel"))
-        bot.reply_to(
-            message,
-            "⚠️ Некорректное имя модели. Введи название латиницей, например:\n"
-            "<code>gemini-3.5-flash-lite</code>\n"
-            "<i>Или несколько моделей через запятую.</i>",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return
-
-    clear_awaiting_model(user_id)
-    saved = set_active_models(parsed)
-    text, markup = build_model_manager_view()
-    bot.reply_to(
-        message,
-        f"✅ Модель обновлена и сохранена: <code>{html.escape(', '.join(saved))}</code>\n\n{text}",
-        parse_mode="HTML",
-        reply_markup=markup,
-    )
-
-
-def build_report_markup(photo_hash, include_profile_btn=True, is_profile=False):
-    markup = InlineKeyboardMarkup(row_width=2)
-    if photo_hash:
-        btn_label = "📊 Подробный разбор профиля" if is_profile else "📊 Подробный разбор"
-        if is_profile:
-            markup.add(InlineKeyboardButton(btn_label, callback_data=f"full_{photo_hash}"))
-        else:
-            markup.add(
-                InlineKeyboardButton(btn_label, callback_data=f"full_{photo_hash}"),
-                InlineKeyboardButton("📤 Карточка для друга", callback_data=f"share_{photo_hash}"),
-            )
-            markup.add(InlineKeyboardButton("📈 План роста (PRO)", callback_data=f"growth_{photo_hash}"))
-    row2 = []
-    if include_profile_btn and not is_profile:
-        row2.append(InlineKeyboardButton("📐 Профиль (PRO)", callback_data="profile_scan"))
-    row2.append(InlineKeyboardButton("⚔️ Баттл", callback_data="battle_start_new"))
-    row2.append(InlineKeyboardButton("🏠 Меню", callback_data="main_menu_new"))
-    markup.add(*row2)
-    return markup
-
-
-def _run_growth_plan_worker(chat_id, user_id, photo_hash, scores_text, full_text, status_msg):
-    try:
-        gender = "f" if is_female_hash(photo_hash) else "m"
-        report_context = f"{scores_text}\n\n{full_text}".strip()[:4500]
-        prompt = get_growth_plan_prompt(gender).format(report_context=report_context)
-        plan_text, _ = run_gemini_text_pipeline(prompt)
-        delete_status_safe(chat_id, status_msg)
-
-        if not plan_text:
-            bot.send_message(
-                chat_id,
-                "⏳ Не удалось сгенерировать план роста прямо сейчас — попробуй нажать кнопку через минуту.",
-            )
-            return
-
-        cache_set_growth_plan(photo_hash, plan_text)
-        send_long_html(chat_id, "📈 Персональный план роста (PRO)", plan_text)
-    except Exception as e:
-        log_error(f"Ошибка в _run_growth_plan_worker: {e}")
-        delete_status_safe(chat_id, status_msg)
-        bot.send_message(chat_id, "⏳ Технический сбой при генерации плана роста. Попробуй ещё раз.")
-    finally:
-        with _growth_busy_lock:
-            _growth_busy.discard((user_id, photo_hash))
-
-
-def _run_share_card_worker(chat_id, user_id, photo_hash, scores_text, metrics_json, source_file_id, status_msg):
-    try:
-        gender = "f" if is_female_hash(photo_hash) else "m"
-        metrics = deserialize_metrics(metrics_json) or extract_metrics_fallback(scores_text, gender=gender)
-        if not metrics:
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "⚠️ Данные отчёта устарели. Отправь фото заново для создания карточки.")
-            return
-
-        if not source_file_id:
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(
-                chat_id,
-                "ℹ️ Этот отчёт был создан до обновления. Отправь фото ещё раз, чтобы сгенерировать карточку для друга.",
-            )
-            return
-
-        src_bytes = download_and_process_file_id(source_file_id)
-        geom = analyze_face_geometry(src_bytes, gender=gender)
-        if geom and metrics.get("symmetry_pct") is None:
-            metrics["symmetry_pct"] = geom["symmetry_pct"]
-        if geom and not metrics.get("face_shape"):
-            metrics["face_shape"] = geom["face_shape"]
-
-        share_bytes = render_share_card(
-            src_bytes,
-            metrics,
-            bot_username=get_bot_username(),
-            geom=geom,
-            get_font_fn=_get_font,
-            crop_portrait_fn=_crop_portrait_with_mesh,
-        )
-        delete_status_safe(chat_id, status_msg)
-
-        uname = get_bot_username()
-        wm_caption = f"📤 <b>Карточка для друга готова!</b>\nСохрани или перешли другу • @{uname}" if uname else "📤 <b>Карточка для друга готова!</b>"
-        with io.BytesIO(share_bytes) as bio:
-            bio.name = "adonis_share_card.jpg"
-            sent = bot.send_photo(chat_id, bio, caption=wm_caption, parse_mode="HTML")
-        if sent and getattr(sent, "photo", None):
-            cache_set_share_file_id(photo_hash, sent.photo[-1].file_id)
-    except Exception as e:
-        log_error(f"Ошибка в _run_share_card_worker: {e}")
-        delete_status_safe(chat_id, status_msg)
-        bot.send_message(chat_id, "⏳ Не удалось собрать карточку для друга. Попробуй ещё раз.")
-    finally:
-        with _share_busy_lock:
-            _share_busy.discard((user_id, photo_hash))
-        gc.collect()
-
-
-def _build_front_caption(scores_text, verdict="", limit_info="", delta_line="", gender="m"):
-    g = normalize_gender(gender)
-    score = extract_final_score(scores_text)
-    m_cat = re.search(r"(?im)^Категория[:\s]+(.+)$", scores_text)
-    cat = m_cat.group(1).strip() if m_cat else (category_by_score(score, gender=g) if score else "")
-    scale_tag = "👩 " if g == "f" else ""
-    head = (
-        f"<b>{scale_tag}Результат: {score:.1f}/8 • {html.escape(cat)}</b>"
-        if score is not None
-        else "<b>Карточка анализа лица готова</b>"
-    )
-    delta_block = f"\n{html.escape(delta_line)}" if delta_line else ""
-    quote_block = f"\n<blockquote>{html.escape(verdict)}</blockquote>" if verdict else ""
-    return f"{head}{delta_block}{quote_block}{limit_info}"
-
-
-def _build_profile_caption(scores_text, verdict="", limit_info="", gender="m"):
-    g = normalize_gender(gender)
-    score = extract_final_score(scores_text)
-    m_cat = re.search(r"(?im)^Категория[:\s]+(.+)$", scores_text)
-    cat = m_cat.group(1).strip() if m_cat else (category_by_score(score, gender=g) if score else "")
-    head = (
-        f"<b>📐 Профиль: {score:.1f}/8 • {html.escape(cat)}</b>"
-        if score is not None
-        else "<b>📐 Анализ бокового профиля готов</b>"
-    )
-    quote_block = f"\n<blockquote>{html.escape(verdict)}</blockquote>" if verdict else ""
-    return f"{head}{quote_block}{limit_info}"
-
-
-def _send_report_card_or_text(
-    chat_id,
-    card_bytes,
-    scores_text,
-    full_text,
-    photo_hash,
-    verdict="",
-    limit_info="",
-    delta_line="",
-    is_profile=False,
-    card_file_id="",
-    gender="m",
-):
-    markup = build_report_markup(
-        photo_hash if full_text else None,
-        include_profile_btn=not is_profile,
-        is_profile=is_profile,
-    )
-    if not verdict:
-        verdict = extract_verdict(scores_text)
-
-    caption = (
-        _build_profile_caption(scores_text, verdict=verdict, limit_info=limit_info, gender=gender)
-        if is_profile
-        else _build_front_caption(scores_text, verdict=verdict, limit_info=limit_info, delta_line=delta_line, gender=gender)
-    )
-
-    if card_file_id:
-        try:
-            bot.send_photo(chat_id, card_file_id, caption=caption, parse_mode="HTML", reply_markup=markup)
-            return card_file_id
-        except Exception as e:
-            log_error(f"Не удалось отправить карточку по file_id, пробую резерв: {e}")
-
-    if card_bytes:
-        try:
-            with io.BytesIO(card_bytes) as bio:
-                bio.name = "adonis_psl_card.jpg"
-                sent = bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=markup)
-            if sent and getattr(sent, "photo", None):
-                return sent.photo[-1].file_id
-            return ""
-        except Exception as e:
-            log_error(f"Не удалось отправить карточку, шлю текстом: {e}")
-
-    title = "Анализ бокового профиля:" if is_profile else "Экспресс-оценка лица:"
-    delta_block = f"\n{html.escape(delta_line)}" if delta_line else ""
-    bot.send_message(
-        chat_id,
-        f"<b>{title}</b>{delta_block}\n\n<blockquote>{html.escape(scores_text)}</blockquote>{limit_info}",
-        parse_mode="HTML",
-        reply_markup=markup,
-    )
-    return ""
-
-
+# ... existing code ...
 def _format_full_breakdown(full_text, geom=None):
     parts = []
     if geom and geom.get("metrics"):
@@ -5916,862 +5535,54 @@ def _format_full_breakdown(full_text, geom=None):
                 lines.append(f"• {m['name']}: {m['display']} — {m['status']} ({m['norm']})")
             else:
                 lines.append(f"• {m['name']}: {m['status']} ({m['norm']})")
-        lines.append(f"• Симметрия: {geom['symmetry_pct']:.1f}% — {geom['symmetry_status']}")
+        lines.append(f"• Симметрия (18 пар, 3D): {geom['symmetry_pct']:.1f}% — {geom['symmetry_status']}")
+        sz = geom.get("symmetry_zones") or {}
+        if sz:
+            lines.append(
+                f"  По зонам: глаза {sz.get('eyes', 0):.0f}% | брови {sz.get('brows', 0):.0f}% | "
+                f"нос/рот {sz.get('midface', 0):.0f}% | контур {sz.get('contour', 0):.0f}%"
+            )
         if geom.get("face_shape"):
             lines.append(f"• Форма лица: {geom['face_shape']}")
+        scv = geom.get("skin_cv")
+        if scv:
+            lines.append(
+                f"• CV-контроль кожи ({int(scv['confidence'] * 100)}%): {scv['lighting_note']}"
+            )
         parts.append("\n".join(lines))
     if full_text:
         parts.append(full_text.strip())
     return "\n\n".join(parts)
-
-
-def _send_no_scans_prompt(chat_id, user_id=None, needed=1):
-    has_sub_bonus = (
-        user_id is not None
-        and is_channel_bonus_enabled()
-        and not is_channel_bonus_claimed(user_id)
-    )
-    first_req, first_days = REF_MILESTONES[0]
-    ref_btn_text = (
-        f"🤝 Пригласить друга (+{REFERRAL_BONUS} скан)"
-        if REFERRAL_BONUS > 0
-        else f"🤝 PRO на {first_days} дн. за {first_req} друзей"
-    )
-    markup = InlineKeyboardMarkup(row_width=1)
-    if has_sub_bonus:
-        markup.add(
-            InlineKeyboardButton(
-                f"📢 +{CHANNEL_SUB_BONUS} скан за подписку на канал",
-                callback_data="channel_bonus",
-            )
-        )
-    markup.add(InlineKeyboardButton(ref_btn_text, callback_data="get_ref"))
-    markup.add(InlineKeyboardButton("💎 Купить сканы / PRO", callback_data="buy_menu"))
-    markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu"))
-
-    need_note = f"Для баттла 1 на 1 нужно минимум <b>{needed} скана</b>." if needed > 1 else "На балансе нет доступных сканов."
-    ref_hint = (
-        f"пригласи друга (+{REFERRAL_BONUS} скан)"
-        if REFERRAL_BONUS > 0
-        else f"пригласи {first_req} друзей и получи PRO на {first_days} дн."
-    )
-    if has_sub_bonus:
-        msg = (
-            f"❌ <b>{need_note}</b>\n\n"
-            f"Подпишись на наш канал (+{CHANNEL_SUB_BONUS} бесплатный скан), "
-            f"{ref_hint} или выбери тариф:"
-        )
-    else:
-        msg = (
-            f"❌ <b>{need_note}</b>\n\n"
-            f"Пригласи {first_req} друзей для бесплатного PRO (/ref) или выбери тариф:"
-            if REFERRAL_BONUS <= 0
-            else f"❌ <b>{need_note}</b>\n\nПригласи друга по ссылке (+{REFERRAL_BONUS} скан) или выбери тариф:"
-        )
-    bot.send_message(chat_id, msg, parse_mode="HTML", reply_markup=markup)
-
-
-def _send_pro_daily_limit_prompt(chat_id, daily_limit, needed=1):
-    markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton("⚡ Докупить пакет сканов", callback_data="buy_menu"))
-    markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu"))
-    if needed > 1:
-        msg = (
-            f"⏳ <b>Недостаточно сканов для баттла (нужно {needed}).</b>\n"
-            f"Дневной лимит PRO ({daily_limit}/день) почти исчерпан — обновится завтра в 00:00 или докупи пакет доп. сканов:"
-        )
-    else:
-        msg = (
-            f"⏳ <b>Дневной лимит PRO исчерпан ({daily_limit}/{daily_limit}).</b>\n"
-            "Лимит обновится завтра в 00:00, либо можно докупить пакет дополнительных сканов:"
-        )
-    bot.send_message(chat_id, msg, parse_mode="HTML", reply_markup=markup)
-
-
+# ... existing code ...
 def _has_enough_scans_for_battle(user_id):
     if is_admin(user_id):
         return True, 0, 0
     free_limit, pro_tier, _, _ = get_user_access(user_id)
     if pro_tier > 0:
-        daily_limit = get_pro_daily_limit_for_tier(pro_tier)
+        daily_limit = get_user_pro_daily_limit(user_id, pro_tier)
         rem_today = get_pro_remaining_today(user_id, pro_tier)
         return (rem_today + free_limit) >= BATTLE_SCAN_COST, pro_tier, daily_limit
     return free_limit >= BATTLE_SCAN_COST, 0, 0
-
-
-def _analyze_front_for_battle(processed_bytes, gender, source_file_id="", fighter_num=1):
-    g = normalize_gender(gender)
-    photo_hash = make_photo_hash(processed_bytes, gender=g, is_profile=False)
-    cached = cache_get(photo_hash)
-    if cached:
-        scores_text, _, _, _, _, _, metrics_json, _ = cached
-        metrics = deserialize_metrics(metrics_json) or extract_metrics_fallback(scores_text, gender=g)
-        if metrics and metrics.get("params"):
-            return metrics, photo_hash, True, None
-
-    geom = analyze_face_geometry(processed_bytes, gender=g)
-    prompt = build_adult_prompt(format_geometry_for_prompt(geom), gender=g)
-    raw_response, api_errors = run_gemini_pipeline(processed_bytes, prompt)
-    if not raw_response:
-        return None, photo_hash, False, format_api_failure(api_errors)
-
-    scores_part, full_text = split_model_response(raw_response)
-    verdict = extract_verdict(scores_part)
-    if geom is None:
-        geom = extract_visual_geometry(scores_part, gender=g)
-    scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g, geom=geom)
-    if not scores_text or not params_dict:
-        return (
-            None,
-            photo_hash,
-            False,
-            f"🤔 Не удалось распознать лицо на <b>фото Бойца {fighter_num}</b>. "
-            "Пришли чёткие фото анфас при хорошем свете — сканы возвращены на баланс.",
-        )
-
-    full_combined = _format_full_breakdown(full_text, geom=geom)
-    card_bytes = None
-    try:
-        card_bytes = render_front_report_card(
-            processed_bytes,
-            params_dict,
-            final_score,
-            category,
-            verdict,
-            geom,
-            bot_username=get_bot_username(),
-            gender=g,
-        )
-    except Exception as card_err:
-        log_error(f"Ошибка рендера карточки в баттле: {card_err}")
-
-    sym_pct = geom["symmetry_pct"] if geom else None
-    face_shape = geom.get("face_shape", "") if geom else ""
-    metrics_json = serialize_metrics(
-        g,
-        final_score,
-        category,
-        verdict,
-        params_dict,
-        symmetry_pct=sym_pct,
-        face_shape=face_shape,
-    )
-    cache_put(
-        photo_hash,
-        scores_text,
-        full_combined,
-        card_image=card_bytes,
-        card_file_id="",
-        metrics_json=metrics_json,
-        source_file_id=source_file_id,
-    )
-    metrics = deserialize_metrics(metrics_json)
-    return metrics, photo_hash, False, None
-
-
-def process_battle_photos(msg1, msg2, gender="m", status_msg=None):
-    user_id = msg1.from_user.id
-    chat_id = msg1.chat.id
-    g = normalize_gender(gender)
-
+# ... existing code ...
     admin_user = is_admin(user_id)
     free_limit, pro_tier, _, _ = get_user_access(user_id)
-    daily_limit = get_pro_daily_limit_for_tier(pro_tier)
-
-    if not admin_user:
-        if pro_tier > 0:
-            if (get_pro_remaining_today(user_id, pro_tier) + free_limit) < BATTLE_SCAN_COST:
-                delete_status_safe(chat_id, status_msg)
-                _send_pro_daily_limit_prompt(chat_id, daily_limit, needed=BATTLE_SCAN_COST)
-                return
-        elif free_limit < BATTLE_SCAN_COST:
-            delete_status_safe(chat_id, status_msg)
-            _send_no_scans_prompt(chat_id, user_id=user_id, needed=BATTLE_SCAN_COST)
-            return
-
-    try:
-        if not status_msg:
-            status_msg = send_status_safe(msg2, "⚔️ Анализирую обоих бойцов по 500 точкам и считаю раунды...")
-        bytes1 = download_and_process_photo(msg1)
-        bytes2 = download_and_process_photo(msg2)
-        fid1 = get_message_media_file_id(msg1)
-        fid2 = get_message_media_file_id(msg2)
-    except ValueError as val_err:
-        delete_status_safe(chat_id, status_msg)
-        bot.send_message(chat_id, f"⚠️ {val_err}")
-        return
-    except Exception as e:
-        delete_status_safe(chat_id, status_msg)
-        log_error(f"Ошибка скачивания фото для баттла: {e}")
-        bot.send_message(chat_id, "⏳ Не удалось скачать одно из фото. Попробуй запустить баттл ещё раз.")
-        return
-
-    consumed_pro, consumed_extra = 0, 0
-    if not admin_user:
-        ok, consumed_pro, consumed_extra = try_consume_battle_scans(
-            user_id, pro_tier, daily_limit, cost=BATTLE_SCAN_COST
-        )
-        if not ok:
-            delete_status_safe(chat_id, status_msg)
-            if pro_tier > 0:
-                _send_pro_daily_limit_prompt(chat_id, daily_limit, needed=BATTLE_SCAN_COST)
-            else:
-                _send_no_scans_prompt(chat_id, user_id=user_id, needed=BATTLE_SCAN_COST)
-            return
-
-    battle_completed = False
-    try:
-        metrics1, _, _, err1 = _analyze_front_for_battle(bytes1, g, source_file_id=fid1, fighter_num=1)
-        if err1 or not metrics1:
-            refund_battle_scans(user_id, consumed_pro, consumed_extra)
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, err1 or "⚠️ Не удалось оценить Бойца 1.", parse_mode="HTML")
-            return
-
-        metrics2, _, _, err2 = _analyze_front_for_battle(bytes2, g, source_file_id=fid2, fighter_num=2)
-        if err2 or not metrics2:
-            refund_battle_scans(user_id, consumed_pro, consumed_extra)
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, err2 or "⚠️ Не удалось оценить Бойца 2.", parse_mode="HTML")
-            return
-
-        battle_data = compute_battle_result(metrics1, metrics2, gender=g)
-        battle_bytes = render_battle_card(
-            bytes1,
-            bytes2,
-            battle_data,
-            metrics1,
-            metrics2,
-            bot_username=get_bot_username(),
-            get_font_fn=_get_font,
-        )
-
-        if battle_data["winner"] == 1:
-            res_head = f"🏆 <b>Боец 1 побеждает</b> (+{battle_data['score_diff']:.1f})"
-        elif battle_data["winner"] == 2:
-            res_head = f"🏆 <b>Боец 2 побеждает</b> (+{battle_data['score_diff']:.1f})"
-        else:
-            res_head = "🤝 <b>Ничья по итоговому баллу</b>"
-
-        limit_info = ""
-        if not admin_user:
-            if pro_tier > 0:
-                pro_left = get_pro_remaining_today(user_id, pro_tier)
-                limit_info = f"\n<i>PRO-сканов на сегодня: {pro_left}/{daily_limit}</i>"
-            else:
-                rem_limit, _, _, _ = get_user_access(user_id)
-                limit_info = f"\n<i>Осталось сканов: {rem_limit}</i>"
-
-        caption = (
-            f"<b>⚔️ Баттл 1 на 1</b>\n"
-            f"{res_head}\n"
-            f"<blockquote>Боец 1: <b>{battle_data['score1']:.1f}/8</b> ({html.escape(battle_data['cat1'])})\n"
-            f"Боец 2: <b>{battle_data['score2']:.1f}/8</b> ({html.escape(battle_data['cat2'])})\n"
-            f"Раунды по чертам: <b>{battle_data['wins1']} : {battle_data['wins2']}</b></blockquote>"
-            f"{limit_info}"
-        )
-
-        markup = InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            InlineKeyboardButton("⚔️ Новый баттл", callback_data="battle_start_new"),
-            InlineKeyboardButton("📸 Анализ анфас", callback_data="scan_front_tip_new"),
-        )
-        markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu_new"))
-
-        delete_status_safe(chat_id, status_msg)
-        with io.BytesIO(battle_bytes) as bio:
-            bio.name = "adonis_battle_1v1.jpg"
-            bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=markup)
-        battle_completed = True
-        record_user_scan_stats(user_id, score=None, scan_increment=BATTLE_SCAN_COST)
-        _notify_referral_credited(user_id)
-
-    except Exception as e:
-        log_error(f"Ошибка в process_battle_photos: {e}")
-        if not battle_completed:
-            refund_battle_scans(user_id, consumed_pro, consumed_extra)
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "⏳ Технический сбой при обработке баттла. Сканы возвращены на баланс.")
-    finally:
-        gc.collect()
-
-
-def process_adult_photo(message, status_msg=None, gender="m"):
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    g = normalize_gender(gender)
-
+    daily_limit = get_user_pro_daily_limit(user_id, pro_tier)
+# ... existing code ...
     free_limit, pro_tier, _, _ = get_user_access(user_id)
     admin_user = is_admin(user_id)
-    daily_limit = get_pro_daily_limit_for_tier(pro_tier)
-
-    if not admin_user:
-        if pro_tier > 0:
-            if get_pro_remaining_today(user_id, pro_tier) <= 0 and free_limit <= 0:
-                delete_status_safe(chat_id, status_msg)
-                _send_pro_daily_limit_prompt(chat_id, daily_limit)
-                return
-        elif free_limit <= 0:
-            delete_status_safe(chat_id, status_msg)
-            _send_no_scans_prompt(chat_id, user_id=user_id)
-            return
-
-    try:
-        if not status_msg:
-            status_msg = send_status_safe(message, "⚡ Сканю пропорции лица по 500 точкам...")
-        processed_bytes = download_and_process_photo(message)
-        source_file_id = get_message_media_file_id(message)
-    except ValueError as val_err:
-        delete_status_safe(chat_id, status_msg)
-        bot.send_message(chat_id, f"⚠️ {val_err}")
-        return
-    except Exception as e:
-        delete_status_safe(chat_id, status_msg)
-        log_error(f"Ошибка скачивания фото: {e}")
-        bot.send_message(chat_id, "⏳ Не удалось скачать фото. Попробуй ещё раз.")
-        return
-
-    photo_hash = make_photo_hash(processed_bytes, gender=g, is_profile=False)
-    cached = cache_get(photo_hash)
-    if cached:
-        scores_text, full_text, card_bytes, card_file_id, _, _, _, old_src_fid = cached
-        delete_status_safe(chat_id, status_msg)
-        sent_fid = _send_report_card_or_text(
-            chat_id,
-            card_bytes,
-            scores_text,
-            full_text,
-            photo_hash,
-            is_profile=False,
-            card_file_id=card_file_id,
-            gender=g,
-        )
-        if not card_file_id and sent_fid:
-            cache_set_card_file_id(photo_hash, sent_fid)
-        if not old_src_fid and source_file_id:
-            with db_conn() as conn:
-                conn.cursor().execute(
-                    "UPDATE photo_cache SET source_file_id = ? WHERE photo_hash = ?",
-                    (source_file_id, photo_hash),
-                )
-        _notify_referral_credited(user_id)
-        return
-
-    consumed_mode = None
-    if not admin_user:
-        if pro_tier > 0:
-            if try_consume_pro_scan(user_id, daily_limit):
-                consumed_mode = "pro"
-            elif try_consume_extra_scan(user_id):
-                consumed_mode = "extra"
-            else:
-                delete_status_safe(chat_id, status_msg)
-                _send_pro_daily_limit_prompt(chat_id, daily_limit)
-                return
-        else:
-            if not try_consume_scan(user_id):
-                delete_status_safe(chat_id, status_msg)
-                _send_no_scans_prompt(chat_id, user_id=user_id)
-                return
-            consumed_mode = "free"
-
-    def refund_if_needed():
-        if consumed_mode in ("free", "extra"):
-            refund_scan(user_id)
-        elif consumed_mode == "pro":
-            refund_pro_scan(user_id)
-
-    scan_completed = False
-    try:
-        geom = analyze_face_geometry(processed_bytes, gender=g)
-        prompt = build_adult_prompt(format_geometry_for_prompt(geom), gender=g)
-        raw_response, api_errors = run_gemini_pipeline(processed_bytes, prompt)
-
-        if not raw_response:
-            refund_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, format_api_failure(api_errors), parse_mode="HTML")
-            return
-
-        scores_part, full_text = split_model_response(raw_response)
-        verdict = extract_verdict(scores_part)
-        if geom is None:
-            geom = extract_visual_geometry(scores_part, gender=g)
-        scores_text, params_dict, final_score, category = normalize_adult_scores(scores_part, gender=g, geom=geom)
-
-        if not scores_text:
-            refund_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "🤔 Не удалось распознать лицо. Пришли чёткое фото анфас при хорошем свете.")
-            return
-
-        full_combined = _format_full_breakdown(full_text, geom=geom)
-        card_bytes = None
-        try:
-            card_bytes = render_front_report_card(
-                processed_bytes,
-                params_dict or {},
-                final_score,
-                category,
-                verdict,
-                geom,
-                bot_username=get_bot_username(),
-                gender=g,
-            )
-        except Exception as card_err:
-            log_error(f"Ошибка рендера карточки: {card_err}")
-
-        if consumed_mode == "free":
-            rem_limit, _, _, _ = get_user_access(user_id)
-            limit_info = (
-                "\n<i>Сканы закончились — получи PRO за друзей (/ref) или пополни баланс (/buy).</i>"
-                if rem_limit == 0
-                else f"\n<i>Осталось сканов: {rem_limit}</i>"
-            )
-        elif consumed_mode == "extra":
-            rem_limit, _, _, _ = get_user_access(user_id)
-            limit_info = f"\n<i>Списан доп. скан из пакета (осталось доп.: {rem_limit})</i>"
-        elif consumed_mode == "pro":
-            pro_left = get_pro_remaining_today(user_id, pro_tier)
-            limit_info = f"\n<i>PRO-сканов на сегодня: {pro_left}/{daily_limit}</i>"
-        else:
-            limit_info = ""
-
-        delta_val = preview_score_delta(user_id, final_score)
-        delta_line = format_score_delta(delta_val)
-
-        delete_status_safe(chat_id, status_msg)
-        sent_file_id = _send_report_card_or_text(
-            chat_id,
-            card_bytes,
-            scores_text,
-            full_combined,
-            photo_hash,
-            verdict=verdict,
-            limit_info=limit_info,
-            delta_line=delta_line,
-            is_profile=False,
-            gender=g,
-        )
-        scan_completed = True
-        metrics_json = serialize_metrics(
-            g,
-            final_score,
-            category,
-            verdict,
-            params_dict or {},
-            symmetry_pct=(geom["symmetry_pct"] if geom else None),
-            face_shape=(geom.get("face_shape", "") if geom else ""),
-        )
-        cache_put(
-            photo_hash,
-            scores_text,
-            full_combined,
-            card_image=card_bytes,
-            card_file_id=sent_file_id,
-            metrics_json=metrics_json,
-            source_file_id=source_file_id,
-        )
-        record_user_scan_stats(user_id, score=final_score)
-        _notify_referral_credited(user_id)
-
-    except Exception as e:
-        log_error(f"Ошибка в process_adult_photo: {e}")
-        if not scan_completed:
-            refund_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "⏳ Произошёл технический сбой. Попробуй ещё раз.")
-    finally:
-        gc.collect()
-
-
-def process_profile_photo(message, status_msg=None, gender="m"):
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    g = normalize_gender(gender)
-
-    def _keep_profile_markup():
-        set_awaiting_profile(user_id, gender=g)
-        m = InlineKeyboardMarkup()
-        m.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_profile"))
-        return m
-
+    daily_limit = get_user_pro_daily_limit(user_id, pro_tier)
+# ... existing code ...
     free_limit, pro_tier, _, _ = get_user_access(user_id)
     admin_user = is_admin(user_id)
-    daily_limit = get_pro_daily_limit_for_tier(pro_tier)
-
-    if not admin_user:
-        if pro_tier <= 0:
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "👑 Анализ бокового профиля доступен только с активным PRO (/buy).")
-            return
-        if get_pro_remaining_today(user_id, pro_tier) <= 0 and free_limit <= 0:
-            delete_status_safe(chat_id, status_msg)
-            _send_pro_daily_limit_prompt(chat_id, daily_limit)
-            return
-
-    try:
-        if not status_msg:
-            status_msg = send_status_safe(message, "📐 Анализирую структуру бокового профиля...")
-        processed_bytes = download_and_process_photo(message)
-    except ValueError as val_err:
-        delete_status_safe(chat_id, status_msg)
-        bot.send_message(
-            chat_id,
-            f"⚠️ {val_err}\nРежим профиля активен — отправь другое фото сбоку или нажми «Отмена».",
-            reply_markup=_keep_profile_markup(),
-        )
-        return
-    except Exception as e:
-        delete_status_safe(chat_id, status_msg)
-        log_error(f"Ошибка скачивания фото профиля: {e}")
-        bot.send_message(chat_id, "⏳ Не удалось скачать фото. Попробуй ещё раз.", reply_markup=_keep_profile_markup())
-        return
-
-    photo_hash = make_photo_hash(processed_bytes, gender=g, is_profile=True)
-    cached = cache_get(photo_hash)
-    if cached:
-        scores_text, full_text, card_bytes, card_file_id, _, _, _, _ = cached
-        delete_status_safe(chat_id, status_msg)
-        _send_report_card_or_text(
-            chat_id,
-            card_bytes,
-            scores_text,
-            full_text,
-            photo_hash,
-            is_profile=True,
-            card_file_id=card_file_id,
-            gender=g,
-        )
-        _notify_referral_credited(user_id)
-        return
-
-    consumed_mode = None
-    if not admin_user:
-        if try_consume_pro_scan(user_id, daily_limit):
-            consumed_mode = "pro"
-        elif try_consume_extra_scan(user_id):
-            consumed_mode = "extra"
-        else:
-            delete_status_safe(chat_id, status_msg)
-            _send_pro_daily_limit_prompt(chat_id, daily_limit)
-            return
-
-    def refund_profile_if_needed():
-        if consumed_mode == "pro":
-            refund_pro_scan(user_id)
-        elif consumed_mode == "extra":
-            refund_scan(user_id)
-
-    scan_completed = False
-    try:
-        raw_response, api_errors = run_gemini_pipeline(processed_bytes, get_profile_prompt(g))
-        if not raw_response:
-            refund_profile_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, format_api_failure(api_errors), parse_mode="HTML", reply_markup=_keep_profile_markup())
-            return
-
-        profile_data, full_text = parse_profile_response(raw_response, gender=g)
-        if not profile_data:
-            refund_profile_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(
-                chat_id,
-                "🤔 Не удалось распознать боковой профиль. Пришли чёткое фото строго сбоку (90°), чтобы была видна линия челюсти.\n\n"
-                "<i>Режим профиля остаётся активным — отправь следующее фото или нажми «Отмена».</i>",
-                parse_mode="HTML",
-                reply_markup=_keep_profile_markup(),
-            )
-            return
-
-        card_bytes = None
-        try:
-            card_bytes = render_profile_report_card(
-                processed_bytes,
-                profile_data,
-                bot_username=get_bot_username(),
-                gender=g,
-            )
-        except Exception as card_err:
-            log_error(f"Ошибка рендера карточки профиля: {card_err}")
-
-        if consumed_mode == "pro":
-            limit_info = f"\n<i>PRO-сканов на сегодня: {get_pro_remaining_today(user_id, pro_tier)}/{daily_limit}</i>"
-        elif consumed_mode == "extra":
-            rem_limit, _, _, _ = get_user_access(user_id)
-            limit_info = f"\n<i>Списан доп. скан из пакета (осталось доп.: {rem_limit})</i>"
-        else:
-            limit_info = ""
-
-        delete_status_safe(chat_id, status_msg)
-        sent_file_id = _send_report_card_or_text(
-            chat_id,
-            card_bytes,
-            profile_data["summary_text"],
-            full_text,
-            photo_hash,
-            verdict=profile_data.get("verdict", ""),
-            limit_info=limit_info,
-            is_profile=True,
-            gender=g,
-        )
-        scan_completed = True
-        cache_put(photo_hash, profile_data["summary_text"], full_text, card_image=card_bytes, card_file_id=sent_file_id)
-        record_user_scan_stats(user_id, score=None)
-        _notify_referral_credited(user_id)
-
-    except Exception as e:
-        log_error(f"Ошибка в process_profile_photo: {e}")
-        if not scan_completed:
-            refund_profile_if_needed()
-            delete_status_safe(chat_id, status_msg)
-            bot.send_message(chat_id, "⏳ Произошёл технический сбой. Попробуй ещё раз.")
-    finally:
-        gc.collect()
-
-
-def scan_worker_loop():
-    while True:
-        _, _, scan_type, payload, status_msg = _scan_queue.get()
-        if scan_type == "battle":
-            msg1, msg2, gender = payload
-            user_id = msg1.from_user.id
-        else:
-            message, gender = payload
-            user_id = message.from_user.id
-
-        try:
-            if scan_type == "profile":
-                process_profile_photo(message, status_msg=status_msg, gender=gender)
-            elif scan_type == "battle":
-                process_battle_photos(msg1, msg2, gender=gender, status_msg=status_msg)
-            else:
-                process_adult_photo(message, status_msg=status_msg, gender=gender)
-        except Exception as e:
-            log_error(f"Ошибка в scan_worker_loop: {e}")
-        finally:
-            release_user(user_id)
-            _scan_queue.task_done()
-
-
-def start_scan_workers():
-    for i in range(SCAN_WORKERS):
-        threading.Thread(target=scan_worker_loop, name=f"scan-worker-{i + 1}", daemon=True).start()
-
-
-def _enqueue_battle(user_id, msg1, msg2, gender):
-    chat_id = msg2.chat.id
-    if not acquire_user(user_id):
-        set_awaiting_battle(user_id, gender=gender, msg1=msg1)
-        bot.send_message(chat_id, "⏳ Предыдущий запрос ещё обрабатывается — подожди пару секунд.")
-        return
-
-    try:
-        _, pro_tier, _, is_adult = get_user_access(user_id)
-        if not is_adult and not is_admin(user_id):
-            release_user(user_id)
-            set_awaiting_battle(user_id, gender=gender, msg1=None)
-            send_adult_confirm(chat_id)
-            return
-
-        if not is_admin(user_id) and pro_tier <= 0 and _scan_queue.qsize() >= MAX_SCAN_QUEUE_SIZE:
-            release_user(user_id)
-            set_awaiting_battle(user_id, gender=gender, msg1=None)
-            bot.send_message(chat_id, "⏳ Очередь переполнена. Попробуй запустить баттл через минуту.")
-            return
-
+    daily_limit = get_user_pro_daily_limit(user_id, pro_tier)
+# ... existing code ...
         if is_admin(user_id) or pro_tier == 2:
             priority = 0
             status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (топ-приоритет)..."
-        elif pro_tier == 1:
+        elif is_moderator(user_id) or pro_tier == 1:
             priority = 1
             status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (PRO-приоритет)..."
-        elif pro_tier == 3:
-            priority = 2
-            status_text = "⚔️ Баттл 1 на 1: сравниваю обоих бойцов (повышенный приоритет)..."
-        else:
-            priority = 3
-            status_text = (
-                "⏳ Баттл добавлен в очередь..."
-                if _scan_queue.qsize() >= SCAN_WORKERS
-                else "⚔️ Баттл 1 на 1: сравниваю обоих бойцов..."
-            )
-
-        status_msg = send_status_safe(msg2, status_text)
-        _scan_queue.put((priority, next(_scan_seq), "battle", (msg1, msg2, gender), status_msg))
-    except Exception as e:
-        release_user(user_id)
-        log_error(f"Ошибка постановки баттла в очередь: {e}")
-        bot.send_message(chat_id, "⏳ Произошла ошибка при запуске баттла. Попробуй ещё раз.")
-
-
-def _flush_battle_album(album_key):
-    with _battle_album_lock:
-        entry = _battle_album_buf.pop(album_key, None)
-    if not entry:
-        return
-    msgs = entry["messages"]
-    user_id = entry["user_id"]
-    gender = entry["gender"]
-    if len(msgs) >= 2:
-        clear_awaiting_battle(user_id)
-        _enqueue_battle(user_id, msgs[0], msgs[1], gender)
-    elif len(msgs) == 1:
-        set_awaiting_battle(user_id, gender=gender, msg1=msgs[0])
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_battle"))
-        bot.send_message(
-            msgs[0].chat.id,
-            "✅ <b>Фото Бойца 1 принято!</b>\nТеперь отправь <b>фото Бойца 2</b>.",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-
-
-def _handle_battle_photo_input(message, battle_state):
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    gender = battle_state["gender"]
-    mgid = getattr(message, "media_group_id", None)
-
-    if message.content_type == "document" and not is_image_document(message):
-        bot.send_message(chat_id, "⚠️ Для баттла пришли фото или изображение (JPG/PNG/WEBP).")
-        return
-
-    if mgid and battle_state.get("msg1") is None:
-        album_key = (user_id, str(mgid))
-        flush_now = False
-        with _battle_album_lock:
-            entry = _battle_album_buf.get(album_key)
-            if entry is None:
-                timer = threading.Timer(1.6, _flush_battle_album, args=(album_key,))
-                timer.daemon = True
-                _battle_album_buf[album_key] = {
-                    "user_id": user_id,
-                    "gender": gender,
-                    "messages": [message],
-                    "timer": timer,
-                }
-                timer.start()
-            else:
-                if len(entry["messages"]) < 2:
-                    entry["messages"].append(message)
-                    if len(entry["messages"]) == 2:
-                        entry["timer"].cancel()
-                        flush_now = True
-        if flush_now:
-            _flush_battle_album(album_key)
-        return
-
-    if battle_state.get("msg1") is None:
-        set_awaiting_battle(user_id, gender=gender, msg1=message)
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_battle"))
-        bot.reply_to(
-            message,
-            "✅ <b>Фото Бойца 1 принято!</b>\nТеперь отправь <b>фото Бойца 2</b>.",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return
-
-    pop_awaiting_battle(user_id)
-    _enqueue_battle(user_id, battle_state["msg1"], message, gender)
-
-
-@bot.message_handler(content_types=["photo", "document"])
-def handle_photo(message):
-    user_id = message.from_user.id
-    touch_user(message.from_user)
-    if is_user_banned(user_id):
-        bot.send_message(message.chat.id, "⛔ Доступ к боту ограничен.")
-        return
-
-    if is_admin(user_id) and _prepare_broadcast_preview(message):
-        return
-
-    if is_admin(user_id) and is_awaiting_restore(user_id):
-        _handle_admin_restore_upload(message)
-        return
-
-    battle_state, battle_expired = get_awaiting_battle(user_id)
-    if battle_expired:
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("⚔️ Запустить баттл заново", callback_data="battle_start"))
-        bot.send_message(
-            message.chat.id,
-            "⏳ <b>Режим баттла 1 на 1 истёк (15 мин).</b>\n"
-            "Нажми кнопку ниже и отправь 2 фото заново, чтобы кадр не ушёл в обычный скан.",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return
-
-    if battle_state is not None:
-        mgid = getattr(message, "media_group_id", None)
-        is_album_second = False
-        if mgid and battle_state.get("msg1") is None:
-            with _battle_album_lock:
-                is_album_second = (user_id, str(mgid)) in _battle_album_buf
-        if not is_album_second and not check_rate_limit(user_id, "media", min_interval=1.2, max_per_min=16):
-            bot.reply_to(message, "⏳ Подожди секунду перед отправкой следующего фото.")
-            return
-        _handle_battle_photo_input(message, battle_state)
-        return
-
-    if _is_duplicate_media_group(user_id, getattr(message, "media_group_id", None)):
-        return
-
-    if not check_rate_limit(user_id, "media", min_interval=2.5, max_per_min=10):
-        bot.reply_to(message, "⏳ Слишком частые запросы. Подожди пару секунд.")
-        return
-
-    is_profile_mode, profile_expired, profile_gender = pop_awaiting_profile(user_id)
-    if profile_expired:
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📐 Включить режим профиля", callback_data="profile_scan"))
-        bot.send_message(
-            message.chat.id,
-            "⏳ <b>Режим анализа бокового профиля истёк (30 мин).</b>\n"
-            "Нажми кнопку ниже и отправь фото заново, чтобы оно не пошло как скан анфас.",
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return
-
-    if message.content_type == "document" and not is_image_document(message):
-        if is_profile_mode:
-            set_awaiting_profile(user_id, gender=profile_gender)
-        bot.send_message(message.chat.id, "Пришли фото или изображение (JPG/PNG/WEBP).")
-        return
-
-    if not acquire_user(user_id):
-        if is_profile_mode:
-            set_awaiting_profile(user_id, gender=profile_gender)
-        bot.send_message(message.chat.id, "⏳ Предыдущее фото ещё обрабатывается — подожди пару секунд.")
-        return
-
-    try:
-        _, pro_tier, _, is_adult = get_user_access(user_id)
-        if not is_adult and not is_admin(user_id):
-            release_user(user_id)
-            if is_profile_mode:
-                set_awaiting_profile(user_id, gender=profile_gender)
-            send_adult_confirm(message.chat.id)
-            return
-
-        if not is_admin(user_id) and pro_tier <= 0 and _scan_queue.qsize() >= MAX_SCAN_QUEUE_SIZE:
-            release_user(user_id)
-            if is_profile_mode:
-                set_awaiting_profile(user_id, gender=profile_gender)
-            bot.send_message(message.chat.id, "⏳ Очередь переполнена. Попробуй отправить фото через минуту.")
-            return
-
-        scan_type = "profile" if is_profile_mode else "front"
-        scan_gender = profile_gender if is_profile_mode else get_user_gender(user_id)
-        front_label = "Сканю пропорции по 500 точкам" if is_mediapipe_available() else "Сканю пропорции лица"
-
+# ... existing code ...
         if is_admin(user_id) or pro_tier == 2:
             priority = 0
             status_text = (
@@ -6779,36 +5590,16 @@ def handle_photo(message):
                 if is_profile_mode
                 else f"⚡ {front_label} (топ-приоритет)..."
             )
-        elif pro_tier == 1:
+        elif is_moderator(user_id) or pro_tier == 1:
             priority = 1
             status_text = (
                 "📐 Анализирую боковой профиль (PRO-приоритет)..."
                 if is_profile_mode
                 else f"⚡ {front_label} (PRO-приоритет)..."
             )
-        elif pro_tier == 3:
-            priority = 2
-            status_text = (
-                "📐 Анализирую боковой профиль (повышенный приоритет)..."
-                if is_profile_mode
-                else f"⚡ {front_label} (повышенный приоритет)..."
-            )
-        else:
-            priority = 3
-            status_text = "⏳ Фото добавлено в очередь..." if _scan_queue.qsize() >= SCAN_WORKERS else f"⚡ {front_label}..."
-
-        status_msg = send_status_safe(message, status_text)
-        _scan_queue.put((priority, next(_scan_seq), scan_type, (message, scan_gender), status_msg))
-    except Exception as e:
-        release_user(user_id)
-        if is_profile_mode:
-            set_awaiting_profile(user_id, gender=profile_gender)
-        log_error(f"Ошибка постановки фото в очередь: {e}")
-        bot.send_message(message.chat.id, "⏳ Произошла ошибка при обработке фото. Попробуй ещё раз.")
-
-
+# ... existing code ...
 def check_plan_allowed(user_id, plan):
-    if plan["type"] in ("pro7", "pro30", "pro_life"):
+    if plan["type"] in ("pro7", "pro30", "pro_days", "pro_hours", "pro_life"):
         _, pro_tier, _, _ = get_user_access(user_id)
         if pro_tier == 2:
             return False, "У тебя уже активен PRO Навсегда!"
@@ -6824,702 +5615,30 @@ def handle_pre_checkout(pre_checkout_query):
 
     payload = pre_checkout_query.invoice_payload or ""
     parts = payload.split(":")
-    if len(parts) in (3, 4) and parts[0] == "plan" and parts[1] in PLANS and parts[2] == str(user_id):
+    plan = get_plan_any(parts[1]) if len(parts) in (3, 4) else None
+    if len(parts) in (3, 4) and parts[0] == "plan" and plan and parts[1] in PLANS and parts[2] == str(user_id):
         plan_id = parts[1]
-        plan = PLANS[plan_id]
         promo_code = parts[3].strip().upper() if len(parts) == 4 else ""
-
-        if promo_code:
-            pct = validate_discount_promo_for_user(user_id, promo_code)
-            if pct <= 0:
-                bot.answer_pre_checkout_query(
-                    pre_checkout_query.id,
-                    ok=False,
-                    error_message="Промокод истёк, исчерпан или привязан к активному крипто-счёту. Открой /buy заново.",
-                )
-                return
-            expected_stars = calc_discounted_price(plan["stars"], pct)
-        else:
-            expected_stars = plan["stars"]
-
-        if pre_checkout_query.currency != "XTR" or pre_checkout_query.total_amount != expected_stars:
-            bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Сумма платежа не совпадает.")
-            return
-        ok, err_msg = check_plan_allowed(user_id, plan)
-        if not ok:
-            bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message=err_msg or "Тариф недоступен.")
-            return
-        bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
-    else:
-        bot.answer_pre_checkout_query(pre_checkout_query.id, ok=False, error_message="Тариф не найден.")
-
-
+# ... existing code ...
 @bot.message_handler(content_types=["successful_payment"])
 def handle_successful_payment(message):
     sp = message.successful_payment
     user_id = message.from_user.id
     parts = (sp.invoice_payload or "").split(":")
-    if len(parts) not in (3, 4) or parts[0] != "plan" or parts[1] not in PLANS or parts[2] != str(user_id):
+    plan = get_plan_any(parts[1]) if len(parts) in (3, 4) else None
+    if len(parts) not in (3, 4) or parts[0] != "plan" or not plan or parts[2] != str(user_id):
         log_error(f"Некорректный successful_payment payload от {user_id}: {sp.invoice_payload}")
         return
 
     plan_id = parts[1]
-    plan = PLANS[plan_id]
     promo_code = parts[3].strip().upper() if len(parts) == 4 else ""
-
-    if promo_code:
-        pct = get_promo_discount_value_raw(promo_code)
-        expected_stars = calc_discounted_price(plan["stars"], pct) if pct > 0 else -1
-    else:
-        expected_stars = plan["stars"]
-
-    if sp.currency != "XTR" or sp.total_amount != expected_stars:
-        log_error(
-            f"Несовпадение суммы Stars от {user_id}: {sp.total_amount} {sp.currency} != {expected_stars} XTR"
-        )
-        return
-
-    if not record_stars_payment(sp.telegram_payment_charge_id, user_id, plan_id, sp.total_amount):
-        return
-
-    if promo_code:
-        consume_discount_promo(user_id, promo_code)
-
-    apply_plan_to_user(user_id, plan_id)
-    bot.send_message(
-        message.chat.id,
-        f"✅ <b>Оплата прошла успешно!</b>\nАктивировано: <b>{html.escape(plan['title'])}</b>.",
-        parse_mode="HTML",
-    )
-
-    username = f"@{message.from_user.username}" if message.from_user.username else "без юзернейма"
-    promo_str = f" (промокод {html.escape(promo_code)})" if promo_code else ""
-    for admin_id in ADMIN_IDS:
-        try:
-            bot.send_message(
-                admin_id,
-                f"⭐ <b>Оплата Telegram Stars</b>\n"
-                f"Юзер: <code>{user_id}</code> ({html.escape(username)})\n"
-                f"Тариф: {html.escape(plan['title'])} — <b>{sp.total_amount} ⭐</b>{promo_str}",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-
-def _build_front_gender_prompt():
-    text = (
-        "<b>📸 Анализ лица анфас (500 точек)</b>\n\n"
-        "<b>Кого оцениваем?</b>\n"
-        "Выбери пол для точного расчёта пропорций и шкалы 1.0–8.0:"
-    )
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("👨 Мужчина", callback_data="front_gender_m"),
-        InlineKeyboardButton("👩 Женщина", callback_data="front_gender_f"),
-    )
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def _build_profile_gender_prompt():
-    text = (
-        "<b>📐 Анализ бокового профиля (PRO)</b>\n\n"
-        "<b>Кого оцениваем?</b>\n"
-        "Выбери пол для подбора профильных критериев и шкалы:"
-    )
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("👨 Мужчина", callback_data="profile_gender_m"),
-        InlineKeyboardButton("👩 Женщина", callback_data="profile_gender_f"),
-    )
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-def _build_battle_gender_prompt():
-    text = (
-        "<b>⚔️ Баттл 1 на 1</b>\n\n"
-        "<blockquote>Два фото анфас — подробный разбор раундов по каждой черте, "
-        "двойной радар и определение победителя.\n"
-        f"Стоимость баттла: <b>{BATTLE_SCAN_COST} скана</b>.</blockquote>\n\n"
-        "<b>Кого сравниваем?</b>\n"
-        "<i>Сравнение проводится строго в рамках одной шкалы (М vs М или Ж vs Ж).</i>"
-    )
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("👨 Мужчины", callback_data="battle_gender_m"),
-        InlineKeyboardButton("👩 Женщины", callback_data="battle_gender_f"),
-    )
-    markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-    return text, markup
-
-
-@bot.callback_query_handler(func=lambda call: True)
-def callback_handler(call):
-    if not call.message:
-        safe_answer(call.id)
-        return
-
-    user_id = call.from_user.id
-    chat_id = call.message.chat.id
-    msg_id = call.message.message_id
-    is_text_msg = call.message.content_type == "text"
-    edit_id = msg_id if is_text_msg else None
-
-    touch_user(call.from_user)
-    if is_user_banned(user_id):
-        safe_answer(call.id, "Доступ ограничен.", show_alert=True)
-        return
-
-    if not check_rate_limit(user_id, "cb", min_interval=0.4, max_per_min=35):
-        safe_answer(call.id, "Не так быстро 🙂")
-        return
-
-    data = call.data or ""
-
-    if data == "confirm_18":
-        set_user_adult(user_id)
-        safe_answer(call.id, "Возраст подтверждён")
-        try:
-            bot.edit_message_text("✅ Доступ открыт. Выбери «Анализ анфас» в меню или отправь фото лица.", chat_id, msg_id)
-        except Exception:
-            bot.send_message(chat_id, "✅ Доступ открыт. Выбери «Анализ анфас» в меню или отправь фото лица.")
-
-    elif data == "main_menu":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_main_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "main_menu_new":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_main_menu_view(user_id)
-        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-    elif data == "cancel_restore":
-        clear_awaiting_restore(user_id)
-        safe_answer(call.id, "Восстановление отменено")
-        text, markup = build_main_menu_view(user_id)
-        edit_or_send(chat_id, f"❌ Восстановление БД отменено.\n\n{text}", reply_markup=markup, message_id=edit_id)
-
-    elif data == "psl_scale":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_psl_scale_view(get_user_gender(user_id))
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "psl_scale_new":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_psl_scale_view(get_user_gender(user_id))
-        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-    elif data in ("scale_m", "scale_f"):
-        safe_answer(call.id)
-        text, markup = build_psl_scale_view("f" if data == "scale_f" else "m")
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "scan_front_tip":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = _build_front_gender_prompt()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "scan_front_tip_new":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = _build_front_gender_prompt()
-        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-    elif data in ("front_gender_m", "front_gender_f"):
-        clear_pending_modes(user_id)
-        g = "f" if data == "front_gender_f" else "m"
-        set_user_gender(user_id, g)
-        cfg = get_gender_config(g)
-        safe_answer(call.id, f"Выбрана {cfg['label_short'].lower()} шкала")
-        text = (
-            f"<b>📸 Анализ анфас • {cfg['label_short']} шкала</b>\n\n"
-            "<blockquote>• Смотри прямо в камеру без наклона головы\n"
-            "• Ровный фронтальный свет, без жёстких теней\n"
-            "• Нейтральное выражение лица, без фильтров и очков</blockquote>\n\n"
-            "Отправь фото прямо сюда в чат."
-        )
-        markup = InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            InlineKeyboardButton("🔄 Сменить пол", callback_data="scan_front_tip"),
-            InlineKeyboardButton("📖 Шкала PSL", callback_data="scale_f" if g == "f" else "scale_m"),
-        )
-        markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "my_profile":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_profile_cabinet_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "buy_menu":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_buy_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "enter_promo":
-        clear_pending_modes(user_id)
-        set_awaiting_promo(user_id)
-        safe_answer(call.id, "Введи промокод")
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_promo"))
-        edit_or_send(
-            chat_id,
-            "🎁 <b>Активация промокода</b>\n\n"
-            "Отправь промокод следующим сообщением в чат (например: <code>ADONIS</code>).",
-            reply_markup=markup,
-            message_id=edit_id,
-        )
-
-    elif data == "cancel_promo":
-        clear_awaiting_promo(user_id)
-        safe_answer(call.id, "Отменено")
-        text, markup = build_main_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "channel_bonus":
-        clear_pending_modes(user_id)
-        if not is_channel_bonus_enabled():
-            safe_answer(call.id, "Бонус пока недоступен.", show_alert=True)
-            return
-        if is_channel_bonus_claimed(user_id):
-            safe_answer(call.id, "Ты уже получил бонус за подписку!", show_alert=True)
-            return
-        safe_answer(call.id)
-        text, markup = build_channel_bonus_view()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "check_sub":
-        if not is_channel_bonus_enabled():
-            safe_answer(call.id, "Канал не настроен.", show_alert=True)
-            return
-        if is_channel_bonus_claimed(user_id):
-            safe_answer(call.id, "Бонус уже получен!", show_alert=True)
-            return
-        try:
-            member = bot.get_chat_member(get_channel_chat_id(), user_id)
-            is_sub = getattr(member, "status", "") in ("member", "administrator", "creator")
-        except Exception as e:
-            log_error(f"Ошибка проверки подписки на {CHANNEL_ID}: {e}")
-            safe_answer(call.id, "Не удалось проверить подписку. Попробуй позже.", show_alert=True)
-            return
-
-        if not is_sub:
-            safe_answer(call.id, "Подписка не найдена. Сначала подпишись на канал!", show_alert=True)
-            return
-
-        if claim_channel_bonus(user_id):
-            safe_answer(call.id, f"+{CHANNEL_SUB_BONUS} скан начислен!", show_alert=True)
-            text, markup = build_main_menu_view(user_id)
-            edit_or_send(
-                chat_id,
-                f"🎉 <b>Спасибо за подписку!</b> Начислено <b>+{CHANNEL_SUB_BONUS} бесплатный скан</b>.\n\n{text}",
-                reply_markup=markup,
-                message_id=edit_id,
-            )
-        else:
-            safe_answer(call.id, "Бонус уже был выдан ранее.", show_alert=True)
-
-    elif data == "get_ref":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_ref_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "support_menu":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = build_support_view()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "profile_scan":
-        clear_pending_modes(user_id)
-        _, pro_tier, _, _ = get_user_access(user_id)
-        if pro_tier <= 0 and not is_admin(user_id):
-            safe_answer(call.id, "Доступно в PRO")
-            markup = InlineKeyboardMarkup(row_width=1)
-            markup.add(InlineKeyboardButton("👑 Подключить PRO", callback_data="buy_menu"))
-            markup.add(InlineKeyboardButton("🤝 Получить PRO за друзей", callback_data="get_ref"))
-            markup.add(InlineKeyboardButton("⬅️ Назад в меню", callback_data="main_menu"))
-            text = (
-                "<b>📐 Анализ бокового профиля (PRO)</b>\n\n"
-                "<blockquote>Структурная карточка по 6 ключевым параметрам (мужская и женская шкалы):\n"
-                "• Проекция подбородка и максиллы\n"
-                "• Контур и чёткость нижней челюсти\n"
-                "• Шейно-подбородочный переход\n"
-                "• Профиль носа и общая гармония</blockquote>\n\n"
-                "Открывается на тарифах <b>PRO на неделю</b>, <b>PRO 30 дней</b>, <b>PRO 6 месяцев</b> и <b>PRO Навсегда</b>."
-            )
-            edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-            return
-
-        safe_answer(call.id)
-        text, markup = _build_profile_gender_prompt()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data in ("profile_gender_m", "profile_gender_f"):
-        clear_pending_modes(user_id)
-        _, pro_tier, _, _ = get_user_access(user_id)
-        if pro_tier <= 0 and not is_admin(user_id):
-            safe_answer(call.id, "Доступно только с PRO.", show_alert=True)
-            return
-        g = "f" if data == "profile_gender_f" else "m"
-        set_user_gender(user_id, g)
-        set_awaiting_profile(user_id, gender=g)
-        cfg = get_gender_config(g)
-        safe_answer(call.id, "Отправь фото в профиль")
-        markup = InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            InlineKeyboardButton("🔄 Сменить пол", callback_data="profile_scan"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel_profile"),
-        )
-        text = (
-            f"<b>📐 Боковой профиль • {cfg['label_short']} шкала</b>\n\n"
-            "<blockquote>Отправь чёткое фото строго <b>сбоку (90°)</b> при хорошем свете, "
-            "чтобы была видна линия челюсти, подбородок и профиль носа.</blockquote>"
-        )
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "cancel_profile":
-        clear_awaiting_profile(user_id)
-        safe_answer(call.id, "Режим профиля отменён")
-        text, markup = build_main_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "battle_start":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = _build_battle_gender_prompt()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "battle_start_new":
-        clear_pending_modes(user_id)
-        safe_answer(call.id)
-        text, markup = _build_battle_gender_prompt()
-        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-    elif data in ("battle_gender_m", "battle_gender_f"):
-        clear_pending_modes(user_id)
-        ok_bal, pro_tier, daily_limit = _has_enough_scans_for_battle(user_id)
-        if not ok_bal:
-            safe_answer(call.id, f"Нужно {BATTLE_SCAN_COST} скана", show_alert=True)
-            if pro_tier > 0:
-                _send_pro_daily_limit_prompt(chat_id, daily_limit, needed=BATTLE_SCAN_COST)
-            else:
-                _send_no_scans_prompt(chat_id, user_id=user_id, needed=BATTLE_SCAN_COST)
-            return
-
-        g = "f" if data == "battle_gender_f" else "m"
-        set_user_gender(user_id, g)
-        set_awaiting_battle(user_id, gender=g, msg1=None)
-        pair_label = "Женщины (Ж vs Ж)" if g == "f" else "Мужчины (М vs М)"
-        safe_answer(call.id, "Отправь 2 фото")
-        markup = InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            InlineKeyboardButton("🔄 Сменить пол", callback_data="battle_start"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel_battle"),
-        )
-        text = (
-            f"<b>⚔️ Баттл 1 на 1 • {pair_label}</b>\n\n"
-            "<blockquote>Отправь <b>2 фото анфас</b> — по очереди (сначала Боец 1, затем Боец 2) "
-            "или сразу одним альбомом из 2 фото.\n"
-            f"Спишется <b>{BATTLE_SCAN_COST} скана</b>.</blockquote>"
-        )
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "cancel_battle":
-        clear_awaiting_battle(user_id)
-        safe_answer(call.id, "Баттл отменён")
-        text, markup = build_main_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data.startswith("plan_"):
-        clear_pending_modes(user_id)
-        plan_id = data[5:]
-        plan = PLANS.get(plan_id)
-        if not plan:
-            safe_answer(call.id, "Тариф не найден.", show_alert=True)
-            return
-        ok, err_msg = check_plan_allowed(user_id, plan)
-        if not ok:
-            safe_answer(call.id, err_msg, show_alert=True)
-            return
-
-        pr = get_plan_pricing(plan_id, user_id=user_id)
-        safe_answer(call.id)
-        markup = InlineKeyboardMarkup(row_width=1)
-        markup.add(InlineKeyboardButton(f"⭐ Оплатить {pr['stars']} Stars (мгновенно)", callback_data=f"stars_{plan_id}"))
-        if crypto_client.is_enabled():
-            markup.add(InlineKeyboardButton(f"💎 Оплатить через @CryptoBot — {pr['rub']} ₽", callback_data=f"crypto_{plan_id}"))
-        markup.add(InlineKeyboardButton("⬅️ К тарифам", callback_data="buy_menu"))
-
-        if pr["promo_code"]:
-            if crypto_client.is_enabled():
-                promo_info = (
-                    f"\n🎁 Промокод <code>{html.escape(pr['promo_code'])}</code>: скидка <b>-{pr['discount_pct']}%</b> "
-                    f"(<s>{pr['orig_stars']} ⭐</s> → <b>{pr['stars']} ⭐</b> | <s>{pr['orig_rub']} ₽</s> → <b>{pr['rub']} ₽</b>)"
-                )
-            else:
-                promo_info = (
-                    f"\n🎁 Промокод <code>{html.escape(pr['promo_code'])}</code>: скидка <b>-{pr['discount_pct']}%</b> "
-                    f"(<s>{pr['orig_stars']} ⭐</s> → <b>{pr['stars']} ⭐</b>)"
-                )
-        else:
-            promo_info = ""
-
-        text = (
-            f"<b>{html.escape(plan['title'])}</b>\n\n"
-            f"<blockquote>{html.escape(plan['desc'])}{promo_info}</blockquote>\n\n"
-            "Выбери удобный способ оплаты:"
-        )
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data.startswith("stars_"):
-        clear_pending_modes(user_id)
-        plan_id = data[6:]
-        plan = PLANS.get(plan_id)
-        if not plan:
-            safe_answer(call.id, "Тариф не найден.", show_alert=True)
-            return
-        ok, err_msg = check_plan_allowed(user_id, plan)
-        if not ok:
-            safe_answer(call.id, err_msg, show_alert=True)
-            return
-
-        pr = get_plan_pricing(plan_id, user_id=user_id)
-        inv_payload = (
-            f"plan:{plan_id}:{user_id}:{pr['promo_code']}"
-            if pr["promo_code"]
-            else f"plan:{plan_id}:{user_id}"
-        )
-        desc = (
-            f"{plan['desc']} (промокод {pr['promo_code']} -{pr['discount_pct']}%)"
-            if pr["promo_code"]
-            else plan["desc"]
-        )
-        safe_answer(call.id, "Открываю счёт...")
-        try:
-            bot.send_invoice(
-                chat_id=chat_id,
-                title=plan["title"],
-                description=desc,
-                invoice_payload=inv_payload,
-                provider_token="",
-                currency="XTR",
-                prices=[LabeledPrice(label=plan["title"], amount=pr["stars"])],
-            )
-        except Exception as e:
-            log_error(f"Ошибка выставления счёта Stars: {e}")
-            bot.send_message(chat_id, "⚠️ Не удалось создать счёт Stars. Попробуй позже или выбери @CryptoBot.")
-
-    elif data.startswith("crypto_"):
-        clear_pending_modes(user_id)
-        plan_id = data[7:]
-        plan = PLANS.get(plan_id)
-        if not plan or not crypto_client.is_enabled():
-            safe_answer(call.id, "Оплата через @CryptoBot временно недоступна.", show_alert=True)
-            return
-        ok, err_msg = check_plan_allowed(user_id, plan)
-        if not ok:
-            safe_answer(call.id, err_msg, show_alert=True)
-            return
-
-        active_list = get_active_crypto_invoices_for_user(user_id)
-        pr_check = get_plan_pricing(plan_id, user_id=user_id, ignore_active_crypto=True)
-        for ex_id, ex_plan, ex_promo, ex_rub, ex_url, ex_exp in active_list:
-            if ex_plan == plan_id and ex_rub == pr_check["rub"] and ex_url:
-                safe_answer(call.id, "Открываю активный счёт")
-                pct = get_promo_discount_value_raw(ex_promo) if ex_promo else 0
-                text, markup = build_crypto_invoice_view(
-                    plan_id, ex_id, ex_rub, ex_url, ex_exp, promo_code=ex_promo, discount_pct=pct
-                )
-                edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-                return
-
-        pr = get_plan_pricing(plan_id, user_id=user_id)
-        safe_answer(call.id, "Создаю крипто-счёт...")
-        uname = get_bot_username()
-        paid_url = f"https://t.me/{uname}" if uname else None
-        inv_payload = f"crypto:{plan_id}:{user_id}:{pr['promo_code']}" if pr["promo_code"] else f"crypto:{plan_id}:{user_id}"
-
-        res, err = crypto_client.create_fiat_invoice(
-            rub_amount=pr["rub"],
-            description=f"Adonis PSL — {plan['title']}",
-            payload=inv_payload,
-            expires_in=CRYPTO_INVOICE_TTL,
-            paid_btn_name="openBot" if paid_url else None,
-            paid_btn_url=paid_url,
-        )
-        if err or not res or not res.get("pay_url"):
-            log_error(f"Ошибка создания счёта CryptoBot: {err}")
-            bot.send_message(chat_id, "⚠️ Не удалось создать счёт @CryptoBot. Попробуй позже или оплати через Telegram Stars.")
-            return
-
-        expires_at = int(time.time()) + CRYPTO_INVOICE_TTL
-        save_crypto_invoice(
-            res["invoice_id"],
-            user_id,
-            plan_id,
-            pr["promo_code"],
-            pr["rub"],
-            res["pay_url"],
-            expires_at,
-        )
-        text, markup = build_crypto_invoice_view(
-            plan_id,
-            res["invoice_id"],
-            pr["rub"],
-            res["pay_url"],
-            expires_at,
-            promo_code=pr["promo_code"],
-            discount_pct=pr["discount_pct"],
-        )
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data.startswith("cryptochk_"):
-        try:
-            inv_id = int(data[10:])
-        except ValueError:
-            safe_answer(call.id, "Некорректный счёт.", show_alert=True)
-            return
-
-        row = get_crypto_invoice_by_id(inv_id)
-        if not row or row[1] != user_id:
-            safe_answer(call.id, "Счёт не найден.", show_alert=True)
-            return
-        _, _, plan_id, _, _, status, _, _ = row
-        if status == "paid":
-            safe_answer(call.id, "Этот счёт уже оплачен!", show_alert=True)
-            text, markup = build_main_menu_view(user_id)
-            edit_or_send(chat_id, f"✅ <b>Оплата уже зачислена!</b>\n\n{text}", reply_markup=markup, message_id=edit_id)
-            return
-        if status != "active":
-            safe_answer(call.id, "Счёт больше не активен.", show_alert=True)
-            text, markup = build_buy_menu_view(user_id)
-            edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-            return
-
-        items, err = crypto_client.get_invoices(inv_id)
-        if err or items is None:
-            safe_answer(call.id, "Не удалось связаться с @CryptoBot. Попробуй через пару секунд.", show_alert=True)
-            return
-
-        item = items[0] if items else None
-        api_status = (item.get("status") or "").lower() if item else "expired"
+# ... existing code ...
         if api_status == "paid":
             ok_fulfill, plan_title = fulfill_crypto_payment(inv_id, item, notify_user=False)
             safe_answer(call.id, "Оплата подтверждена!", show_alert=True)
-            title_txt = plan_title or PLANS.get(plan_id, {}).get("title", "Тариф")
+            title_txt = plan_title or (get_plan_any(plan_id) or {}).get("title", "Тариф")
             text, markup = build_main_menu_view(user_id)
-            edit_or_send(
-                chat_id,
-                f"✅ <b>Оплата через @CryptoBot прошла успешно!</b>\nАктивировано: <b>{html.escape(title_txt)}</b>.\n\n{text}",
-                reply_markup=markup,
-                message_id=edit_id,
-            )
-            return
-
-        if api_status == "expired":
-            mark_crypto_invoice_status(inv_id, "expired")
-            safe_answer(call.id, "Срок действия счёта истёк.", show_alert=True)
-            text, markup = build_buy_menu_view(user_id)
-            edit_or_send(
-                chat_id,
-                f"⏳ Счёт <code>#{inv_id}</code> истёк. Создай новый счёт в меню тарифов:\n\n{text}",
-                reply_markup=markup,
-                message_id=edit_id,
-            )
-            return
-
-        safe_answer(call.id, "Оплата пока не поступила. Если ты только что оплатил — нажми ещё раз через 5 сек.", show_alert=True)
-
-    elif data.startswith("cryptocancel_"):
-        try:
-            inv_id = int(data[13:])
-        except ValueError:
-            safe_answer(call.id, "Некорректный счёт.", show_alert=True)
-            return
-
-        row = get_crypto_invoice_by_id(inv_id)
-        if not row or row[1] != user_id:
-            safe_answer(call.id, "Счёт не найден.", show_alert=True)
-            return
-        if row[5] != "active":
-            safe_answer(call.id, "Счёт уже закрыт.")
-            text, markup = build_buy_menu_view(user_id)
-            edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-            return
-
-        items, _ = crypto_client.get_invoices(inv_id)
-        if items and (items[0].get("status") or "").lower() == "paid":
-            _, plan_title = fulfill_crypto_payment(inv_id, items[0], notify_user=False)
-            safe_answer(call.id, "Счёт уже оплачен — доступ выдан!", show_alert=True)
-            text, markup = build_main_menu_view(user_id)
-            edit_or_send(
-                chat_id,
-                f"✅ <b>Оплата уже поступила!</b> Активировано: <b>{html.escape(plan_title)}</b>.\n\n{text}",
-                reply_markup=markup,
-                message_id=edit_id,
-            )
-            return
-
-        crypto_client.delete_invoice(inv_id)
-        mark_crypto_invoice_status(inv_id, "cancelled")
-        safe_answer(call.id, "Счёт отменён")
-        text, markup = build_buy_menu_view(user_id)
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data.startswith("setmodel_"):
-        if not is_admin(user_id):
-            safe_answer(call.id, "Нет прав.", show_alert=True)
-            return
-        clear_awaiting_model(user_id)
-        chosen = data[9:].strip()
-        parsed = parse_models_input(chosen)
-        if not parsed:
-            safe_answer(call.id, "Некорректная модель.", show_alert=True)
-            return
-        set_active_models(parsed)
-        safe_answer(call.id, f"Установлена {parsed[0]}")
-        text, markup = build_model_manager_view()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
-    elif data == "model_custom":
-        if not is_admin(user_id):
-            safe_answer(call.id, "Нет прав.", show_alert=True)
-            return
-        clear_pending_modes(user_id)
-        set_awaiting_model(user_id)
-        safe_answer(call.id, "Отправь название модели")
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="model_cancel"))
-        edit_or_send(
-            chat_id,
-            "✏️ <b>Ввод своей модели Gemini</b>\n\n"
-            "Отправь следующим сообщением точное название модели (например: "
-            "<code>gemini-3.5-flash-lite</code>) или несколько через запятую.",
-            reply_markup=markup,
-            message_id=edit_id,
-        )
-
-    elif data == "model_cancel":
-        if not is_admin(user_id):
-            safe_answer(call.id)
-            return
-        clear_awaiting_model(user_id)
-        safe_answer(call.id, "Отменено")
-        text, markup = build_model_manager_view()
-        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
-
+# ... existing code ...
     elif data == "model_reset_cd":
         if not is_admin(user_id):
             safe_answer(call.id, "Нет прав.", show_alert=True)
@@ -7527,194 +5646,138 @@ def callback_handler(call):
         reset_model_cooldowns()
         safe_answer(call.id, "Паузы 404/429 сброшены!", show_alert=True)
 
-    elif data == "bc_cancel":
-        if not is_admin(user_id):
-            safe_answer(call.id)
+    elif data == "staff_panel":
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
             return
-        clear_broadcast_state(user_id)
-        safe_answer(call.id, "Рассылка отменена")
-        try:
-            bot.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
-        except Exception:
-            pass
-        bot.send_message(chat_id, "❌ Рассылка отменена.")
-
-    elif data == "bc_send":
-        if not is_admin(user_id):
-            safe_answer(call.id)
-            return
-        with _broadcast_lock:
-            payload = _broadcast_state.pop(user_id, None)
-        if not payload or payload.get("step") != "ready":
-            safe_answer(call.id, "Нет активного черновика.", show_alert=True)
-            return
-        safe_answer(call.id, "Запускаю рассылку...")
-        try:
-            bot.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
-        except Exception:
-            pass
-        bot.send_message(chat_id, "🚀 Рассылка запущена в фоне...")
-        threading.Thread(target=_run_broadcast_worker, args=(chat_id, payload), daemon=True).start()
-
-    elif data.startswith("full_"):
-        photo_hash = data[5:]
-        if not is_valid_photo_hash(photo_hash):
-            safe_answer(call.id, "Некорректный идентификатор отчёта.", show_alert=True)
-            return
-        cached = cache_get(photo_hash)
-        if cached and cached[1]:
-            safe_answer(call.id, "Загружаю разбор...")
-            title = "📐 Разбор бокового профиля" if is_profile_hash(photo_hash) else "💬 Подробный разбор"
-            send_long_html(chat_id, title, cached[1])
-        else:
-            safe_answer(call.id, "Разбор устарел, отправь фото заново.", show_alert=True)
-
-    elif data.startswith("share_"):
-        photo_hash = data[6:]
-        if not is_valid_photo_hash(photo_hash) or is_profile_hash(photo_hash):
-            safe_answer(call.id, "Карточка для друга доступна только для скана анфас.", show_alert=True)
-            return
-
-        cached = cache_get(photo_hash)
-        if not cached:
-            safe_answer(call.id, "Отчёт устарел, отправь фото заново.", show_alert=True)
-            return
-
-        scores_text, _, _, _, _, share_file_id, metrics_json, source_file_id = cached
-        if share_file_id:
-            safe_answer(call.id, "Отправляю карточку...")
-            uname = get_bot_username()
-            wm_cap = f"📤 <b>Карточка для друга</b>\nСохрани или перешли другу • @{uname}" if uname else "📤 <b>Карточка для друга</b>"
-            try:
-                bot.send_photo(chat_id, share_file_id, caption=wm_cap, parse_mode="HTML")
-                return
-            except Exception as e:
-                log_error(f"Не удалось отправить share_file_id, пересобираю: {e}")
-
-        busy_key = (user_id, photo_hash)
-        with _share_busy_lock:
-            if busy_key in _share_busy:
-                safe_answer(call.id, "Карточка уже собирается...")
-                return
-            _share_busy.add(busy_key)
-
-        safe_answer(call.id, "Генерирую карточку для друга...")
-        status_msg = bot.send_message(chat_id, "📤 Собираю стильную карточку для пересыла...")
-        threading.Thread(
-            target=_run_share_card_worker,
-            args=(chat_id, user_id, photo_hash, scores_text, metrics_json, source_file_id, status_msg),
-            daemon=True,
-        ).start()
-
-    elif data.startswith("growth_"):
-        photo_hash = data[7:]
-        if not is_valid_photo_hash(photo_hash) or is_profile_hash(photo_hash):
-            safe_answer(call.id, "Некорректный идентификатор отчёта.", show_alert=True)
-            return
-
-        _, pro_tier, _, _ = get_user_access(user_id)
-        if pro_tier <= 0 and not is_admin(user_id):
-            safe_answer(call.id, "Доступно в PRO")
-            markup = InlineKeyboardMarkup(row_width=1)
-            markup.add(InlineKeyboardButton("👑 Подключить PRO", callback_data="buy_menu"))
-            markup.add(InlineKeyboardButton("🤝 Получить PRO за друзей", callback_data="get_ref"))
-            bot.send_message(
-                chat_id,
-                "<b>📈 Персональный план роста (PRO)</b>\n\n"
-                "<blockquote>По результатам твоего скана бот составит пошаговый план:\n"
-                "• Топ-3 зоны роста с максимальным эффектом\n"
-                "• Подбор стрижки/причёски строго под твою форму лица\n"
-                "• Чек-лист по коже, бровям, отёчности и уходу на 30 дней</blockquote>\n\n"
-                f"Открывается на тарифах <b>PRO</b> или бесплатно за {REF_MILESTONES[0][0]} приглашённых друзей.",
-                parse_mode="HTML",
-                reply_markup=markup,
-            )
-            return
-
-        cached = cache_get(photo_hash)
-        if not cached:
-            safe_answer(call.id, "Отчёт устарел, отправь фото заново.", show_alert=True)
-            return
-
-        scores_text, full_text, _, _, growth_plan, _, _, _ = cached
-        if growth_plan:
-            safe_answer(call.id, "Загружаю план роста...")
-            send_long_html(chat_id, "📈 Персональный план роста (PRO)", growth_plan)
-            return
-
-        busy_key = (user_id, photo_hash)
-        with _growth_busy_lock:
-            if busy_key in _growth_busy:
-                safe_answer(call.id, "План уже составляется, подожди пару секунд...")
-                return
-            _growth_busy.add(busy_key)
-
-        safe_answer(call.id, "Составляю персональный план...")
-        status_msg = bot.send_message(chat_id, "📈 Составляю персональный план роста по твоим метрикам...")
-        threading.Thread(
-            target=_run_growth_plan_worker,
-            args=(chat_id, user_id, photo_hash, scores_text, full_text, status_msg),
-            daemon=True,
-        ).start()
-
-    else:
+        clear_pending_modes(user_id)
         safe_answer(call.id)
+        text, markup = build_staff_panel_view(user_id)
+        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
 
-
-@bot.message_handler(content_types=["text"])
-def handle_fallback_text(message):
-    user_id = message.from_user.id
-    touch_user(message.from_user)
-    if is_user_banned(user_id):
-        return
-
-    if is_admin(user_id) and is_awaiting_restore(user_id):
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_restore"))
-        bot.reply_to(
-            message,
-            "📥 Жду файл бэкапа <code>.db</code> как документ (или нажми «Отмена»).",
-            parse_mode="HTML",
-            reply_markup=markup,
+    elif data == "staff_stats":
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
+            return
+        safe_answer(call.id)
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("🔄 Обновить", callback_data="staff_stats"),
+            InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
         )
-        return
+        edit_or_send(chat_id, get_bot_stats_text(), reply_markup=markup, message_id=edit_id)
 
-    if is_awaiting_promo(user_id):
-        clear_awaiting_promo(user_id)
-        ok, ptype, msg_text = activate_promocode_for_user(user_id, message.text)
-        markup = InlineKeyboardMarkup(row_width=1)
-        if ok and ptype == "discount":
-            markup.add(InlineKeyboardButton("💎 Перейти к тарифам со скидкой", callback_data="buy_menu"))
-        elif not ok:
-            markup.add(InlineKeyboardButton("🔁 Попробовать другой код", callback_data="enter_promo"))
-        markup.add(InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu"))
-        bot.reply_to(message, msg_text, parse_mode="HTML", reply_markup=markup)
-        return
+    elif data == "staff_pro":
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
+            return
+        safe_answer(call.id)
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("💳 Купленные", callback_data="staff_pro_paid"),
+            InlineKeyboardButton("🤝 За друзей", callback_data="staff_pro_ref"),
+        )
+        markup.add(
+            InlineKeyboardButton("🎁 Промо", callback_data="staff_pro_promo"),
+            InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
+        )
+        edit_or_send(chat_id, build_pro_list_text(""), reply_markup=markup, message_id=edit_id)
 
-    if is_awaiting_battle(user_id):
-        state, _ = get_awaiting_battle(user_id)
+    elif data in ("staff_pro_paid", "staff_pro_ref", "staff_pro_promo"):
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
+            return
+        safe_answer(call.id)
+        flt = {"staff_pro_paid": "купленные", "staff_pro_ref": "друзья", "staff_pro_promo": "промо"}[data]
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("👑 Все PRO", callback_data="staff_pro"),
+            InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
+        )
+        edit_or_send(chat_id, build_pro_list_text(flt), reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_plans":
+        if not is_admin(user_id):
+            safe_answer(call.id, "Только для владельца.", show_alert=True)
+            return
+        safe_answer(call.id)
+        text, markup = build_plans_admin_view()
+        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_mods":
+        if not is_admin(user_id):
+            safe_answer(call.id, "Только для владельца.", show_alert=True)
+            return
+        safe_answer(call.id)
+        text, markup = build_mods_admin_view()
+        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_promos":
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
+            return
+        safe_answer(call.id)
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            InlineKeyboardButton("🔄 Обновить", callback_data="staff_promos"),
+            InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"),
+        )
+        edit_or_send(chat_id, _build_promos_list_text(), reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_help":
+        if not is_staff(user_id):
+            safe_answer(call.id, "Нет прав.", show_alert=True)
+            return
+        safe_answer(call.id)
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_battle"))
-        if state and state.get("msg1") is not None:
-            hint = "⚔️ Жду <b>фото Бойца 2</b> для баттла. Пришли фото анфас или нажми «Отмена»."
-        else:
-            hint = "⚔️ Сейчас активен режим <b>Баттл 1 на 1</b>. Пришли 2 фото анфас (по очереди или альбомом) или нажми «Отмена»."
-        bot.reply_to(message, hint, parse_mode="HTML", reply_markup=markup)
-    elif is_awaiting_profile(user_id):
+        markup.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff_panel"))
+        help_txt = get_admin_help_text() if is_admin(user_id) else get_mod_help_text()
+        edit_or_send(chat_id, help_txt, reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_models":
+        if not is_admin(user_id):
+            safe_answer(call.id, "Только для владельца.", show_alert=True)
+            return
+        safe_answer(call.id)
+        text, markup = build_model_manager_view()
+        edit_or_send(chat_id, text, reply_markup=markup, message_id=edit_id)
+
+    elif data == "staff_backup":
+        if not is_admin(user_id):
+            safe_answer(call.id, "Только для владельца.", show_alert=True)
+            return
+        safe_answer(call.id, "Создаю бэкап...")
+        ok, _ = send_db_backup_to_chat(chat_id, caption_prefix="💾 Ручной бэкап БД")
+        if not ok:
+            bot.send_message(chat_id, "❌ Не удалось отправить бэкап БД.")
+
+    elif data == "staff_broadcast":
+        if not is_admin(user_id):
+            safe_answer(call.id, "Только для владельца.", show_alert=True)
+            return
+        clear_pending_modes(user_id)
+        with _broadcast_lock:
+            _broadcast_state[user_id] = {"step": "await_content"}
+        safe_answer(call.id, "Отправь пост для рассылки")
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="cancel_profile"))
-        bot.reply_to(
-            message,
-            "📐 Сейчас активен режим <b>бокового профиля</b>. Пришли фото сбоку (90°) или нажми «Отмена».",
-            parse_mode="HTML",
+        markup.add(InlineKeyboardButton("❌ Отмена", callback_data="bc_cancel"))
+        edit_or_send(
+            chat_id,
+            "📢 <b>Режим рассылки</b>\n\n"
+            "Отправь следующим сообщением <b>текст</b> или <b>фото с подписью</b>. "
+            "Перед отправкой покажу предпросмотр.",
             reply_markup=markup,
+            message_id=edit_id,
         )
 
-
+    elif data == "bc_cancel":
+# ... existing code ...
 if __name__ == "__main__":
     init_db()
     ensure_user_columns()
     load_active_models_from_db()
+    load_plans_from_db()
+    load_moderators_from_db()
     setup_bot_commands()
     start_scan_workers()
     start_auto_backup_worker()
@@ -7722,19 +5785,5 @@ if __name__ == "__main__":
     is_mediapipe_available()
     uname = get_bot_username()
     cb_info = "CryptoBot ON" if crypto_client.is_enabled() else "CryptoBot OFF"
-    print(f"🚀 Adonis PSL Bot (@{uname or 'unknown'}) запущен! [{cb_info}] [DB: {DB_PATH}]")
-
-    while True:
-        try:
-            bot.infinity_polling(
-                timeout=30,
-                long_polling_timeout=25,
-                skip_pending=True,
-            )
-        except KeyboardInterrupt:
-            crypto_poller.stop()
-            print("🛑 Бот остановлен вручную.")
-            break
-        except Exception as e:
-            log_error(f"Сбой polling, перезапуск через 5 сек: {e}")
-            time.sleep(5)
+    print(f"🚀 Adonis PSL Bot (@{uname or 'unknown'}) запущен! [{cb_info}] [DB: {DB_PATH}] [Plans: {len(PLANS)}]")
+# ... existing code ...
