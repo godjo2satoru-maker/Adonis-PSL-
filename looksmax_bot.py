@@ -3192,23 +3192,26 @@ def _build_500_points_2d(pts_478):
     return pts[:500]
 
 
-def _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w):
+def _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w, fwhr=None, lower_jaw_w=None):
     hw_ratio = face_h / max(1e-5, cheek_w)
     jaw_ratio = jaw_w / max(1e-5, cheek_w)
     fore_ratio = forehead_w / max(1e-5, cheek_w)
+    taper_ratio = (lower_jaw_w / max(1e-5, cheek_w)) if lower_jaw_w is not None else None
 
-    if hw_ratio >= 1.42:
-        return "Прямоугольное" if jaw_ratio >= 0.78 else "Вытянутое"
-    if hw_ratio <= 1.26:
-        return "Квадратное" if jaw_ratio >= 0.78 else "Круглое"
-    if jaw_ratio >= 0.805 and fore_ratio >= 0.82:
-        return "Квадратное" if hw_ratio < 1.36 else "Прямоугольное"
-    if fore_ratio <= 0.835 and jaw_ratio <= 0.775:
-        return "Ромбовидное"
-    if fore_ratio >= 0.855 and jaw_ratio <= 0.755:
-        return "Сердцевидное"
-    if jaw_ratio >= 0.815:
+    if hw_ratio >= 1.41 or (fwhr is not None and fwhr < 1.74 and hw_ratio >= 1.32):
+        return "Прямоугольное" if jaw_ratio >= 0.80 else "Вытянутое"
+    if hw_ratio <= 1.25:
+        if jaw_ratio >= 0.80 and (fwhr is None or fwhr >= 1.84):
+            return "Квадратное"
+        return "Круглое"
+    if jaw_ratio >= 0.83 and fore_ratio >= 0.83 and hw_ratio <= 1.33 and (fwhr is None or fwhr >= 1.84):
         return "Квадратное"
+    if jaw_ratio >= 0.82 and hw_ratio > 1.33:
+        return "Прямоугольное"
+    if fore_ratio <= 0.875 and (jaw_ratio <= 0.80 or (taper_ratio is not None and taper_ratio <= 0.58)):
+        return "Ромбовидное"
+    if fore_ratio >= 0.88 and jaw_ratio <= 0.77:
+        return "Сердцевидное"
     return "Овальное"
 
 
@@ -3334,6 +3337,23 @@ def analyze_face_geometry(image_bytes, gender="m"):
         rt_deg = math.degrees(math.atan2(ap(362)[1] - ap(263)[1], max(1.0, ap(263)[0] - ap(362)[0])))
         canthal_tilt = (lt_deg + rt_deg) * 0.5
 
+        l_eye_w = dist2d(ap(33), ap(133))
+        r_eye_w = dist2d(ap(362), ap(263))
+        l_eye_h = (
+            abs(ap(145)[1] - ap(159)[1])
+            + abs(ap(153)[1] - ap(158)[1])
+            + abs(ap(144)[1] - ap(160)[1])
+        ) / 3.0
+        r_eye_h = (
+            abs(ap(374)[1] - ap(386)[1])
+            + abs(ap(380)[1] - ap(385)[1])
+            + abs(ap(373)[1] - ap(387)[1])
+        ) / 3.0
+        eye_aspect_ratio = round(
+            (l_eye_w / max(1.0, l_eye_h) + r_eye_w / max(1.0, r_eye_h)) * 0.5,
+            2,
+        )
+
         esr = interpupil / max(1.0, cheek_w)
 
         philtrum_h = max(1.0, ap(0)[1] - ap(2)[1])
@@ -3365,10 +3385,18 @@ def analyze_face_geometry(image_bytes, gender="m"):
         brow_to_eye = brow_gap / max(1.0, interpupil)
 
         jaw_w = abs(ap(397)[0] - ap(172)[0])
+        lower_jaw_w = abs(ap(378)[0] - ap(149)[0])
         forehead_w = abs(ap(284)[0] - ap(54)[0])
         jaw_to_cheek = jaw_w / max(1.0, cheek_w)
         face_h = max(1.0, (ap(152)[1] - ap(10)[1]) * 1.12)
-        face_shape = _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w)
+        face_shape = _classify_face_shape(
+            face_h,
+            cheek_w,
+            forehead_w,
+            jaw_w,
+            fwhr=fwhr,
+            lower_jaw_w=lower_jaw_w,
+        )
 
         raw_values = {
             "midface_ratio": midface_ratio,
@@ -3418,6 +3446,8 @@ def analyze_face_geometry(image_bytes, gender="m"):
             "face_shape": face_shape,
             "jaw_to_cheek": round(jaw_to_cheek, 3),
             "upper_to_mid": round(upper_to_mid, 3),
+            "eye_aspect_ratio": eye_aspect_ratio,
+            "fwhr_val": round(fwhr, 3),
             "bio_score": bio_score,
             "yaw_deg": round(yaw_deg, 1),
             "pitch_deg": round(pitch_deg, 1),
@@ -3492,10 +3522,11 @@ def format_geometry_for_prompt(geom):
     if not geom:
         return ""
     lines = [
-        f"ОБЪЕКТИВНЫЕ 3D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ (используй как ориентир, не выдумывай другие цифры):",
-        f"- Форма лица: {geom.get('face_shape', 'Овальное')}",
-        f"- Поза головы: поворот yaw {geom.get('yaw_deg', 0):+.1f}°, наклон pitch {geom.get('pitch_deg', 0):+.1f}°",
-        f"- 18-парная 3D-симметрия: {geom.get('symmetry_pct', 90.0):.1f}%",
+        f"СПРАВОЧНЫЕ 2D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ "
+        "(ТОЛЬКО СЫРЫЕ ЦИФРЫ БЕЗ ОЦЕНОК — ОНИ НЕ ОТРАЖАЮТ 3D-РЕЛЬЕФ КОСТЕЙ, HOODING ГЛАЗ И ВПАЛОСТЬ ЩЁК, ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ):",
+        f"- Предварительная 2D-форма лица: {geom.get('face_shape', 'Овальное')}",
+        f"- Поза головы: yaw {geom.get('yaw_deg', 0):+.1f}°, pitch {geom.get('pitch_deg', 0):+.1f}°",
+        f"- 18-парная 2D-симметрия: {geom.get('symmetry_pct', 90.0):.1f}%",
     ]
     sz = geom.get("symmetry_zones") or {}
     if sz:
@@ -3503,15 +3534,20 @@ def format_geometry_for_prompt(geom):
             f"  (глаза {sz.get('eyes', 90):.0f}%, брови {sz.get('brows', 90):.0f}%, "
             f"нос/рот {sz.get('nose_mouth', 90):.0f}%, контур {sz.get('contour', 90):.0f}%)"
         )
-    if geom.get("bio_score") is not None:
-        lines.append(f"- Биометрический индекс 2D-пропорций: {geom['bio_score']:.1f}/10")
+    if geom.get("eye_aspect_ratio") is not None:
+        lines.append(
+            f"- Компактность разреза глаз (ширина/высота): {geom['eye_aspect_ratio']:.2f} "
+            "(обычно <3.0 открытые/средние, >=3.3 узкие компактные)"
+        )
     if geom.get("jaw_to_cheek") is not None:
         lines.append(f"- Ширина челюсти к скулам: {geom['jaw_to_cheek']:.3f}")
     if geom.get("upper_to_mid") is not None:
         lines.append(f"- Верхняя треть (лоб) к средней: {geom['upper_to_mid']:.3f}")
 
     for m in geom.get("metrics") or []:
-        lines.append(f"  • {m['name']}: {m['display']} ({m['norm']}) → {m['status']}")
+        disp = m.get("display") or ""
+        if disp:
+            lines.append(f"  • {m['name']}: {disp} ({m['norm']})")
 
     return "\n".join(lines)
 
@@ -3739,6 +3775,8 @@ def _format_full_breakdown(part2, geom=None):
             bio_lines.append(f"• Верхняя треть к средней: {utm:.2f} ({fore_desc})")
         if geom.get("jaw_to_cheek") is not None:
             bio_lines.append(f"• Челюсть к скулам: {float(geom['jaw_to_cheek']):.2f}")
+        if geom.get("eye_aspect_ratio") is not None:
+            bio_lines.append(f"• Компактность глаз (ширина/высота): {float(geom['eye_aspect_ratio']):.2f}")
         sym = geom.get("symmetry_pct")
         sz = geom.get("symmetry_zones") or {}
         if sym is not None:
@@ -3833,15 +3871,29 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     params = {k: calibrate_single_score(v) for k, v in raw_params.items()}
     low_txt = (raw + " " + (full_text or "")).lower()
 
+    core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
+    core_avg = sum(core_vals) / len(core_vals) if core_vals else params.get("Гармония", 5.2)
+
+    if g == "m" and geom and geom.get("eye_aspect_ratio") is not None and "Глаза" in params:
+        ear = float(geom["eye_aspect_ratio"])
+        if ear < 2.55 and params["Глаза"] > 7.2:
+            params["Глаза"] = round(max(6.4, params["Глаза"] - 0.6), 1)
+            core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
+            core_avg = sum(core_vals) / len(core_vals) if core_vals else core_avg
+
+    if "Гармония" in params and params["Гармония"] > core_avg + 0.5:
+        params["Гармония"] = round(core_avg + 0.5, 1)
+
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
-        core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
-        core_avg = sum(core_vals) / len(core_vals) if core_vals else params["Пропорции"]
-        w_bio = 0.16 if core_avg >= 7.3 else 0.25
+        eff_bio = min(float(bio_score), core_avg + 0.4)
+        w_bio = 0.16
         params["Пропорции"] = round(
-            max(1.0, min(SCALE_MAX, params["Пропорции"] * (1.0 - w_bio) + float(bio_score) * w_bio)),
+            max(1.0, min(SCALE_MAX, params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio)),
             1,
         )
+        if g == "m" and geom.get("fwhr_val") is not None and float(geom["fwhr_val"]) < 1.74 and core_avg < 7.1:
+            params["Пропорции"] = round(min(params["Пропорции"], 6.6), 1)
 
     geom_metrics_by_name = {m.get("name"): m for m in ((geom or {}).get("metrics") or [])}
     harmony_ref = params.get("Гармония", 5.2)
@@ -3885,6 +3937,11 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             "асимметричный нос",
             "тяжёлый кончик",
             "тяжелый кончик",
+            "мягкий кончик",
+            "округлый кончик",
+            "утолщ",
+            "длинный нос",
+            "крупный кончик",
         )
         if (
             nm_ic
@@ -3893,7 +3950,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and nm_mo.get("status") in ("Идеал", "Близко к идеалу", "В норме")
             and not any(bw in low_txt for bw in bad_nose_words)
         ):
-            nose_floor = round(max(5.4, harmony_ref - 0.7), 1)
+            nose_floor = round(min(6.7, max(5.2, harmony_ref - 0.8)), 1)
             if params["Нос"] < nose_floor:
                 params["Нос"] = nose_floor
 
@@ -3910,7 +3967,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and lip_m.get("status") in ("Идеал", "Близко к идеалу")
             and not any(bw in low_txt for bw in bad_lip_words)
         ):
-            lip_floor = round(max(5.4, harmony_ref - 0.7), 1)
+            lip_floor = round(min(6.7, max(5.2, harmony_ref - 0.8)), 1)
             if params["Губы"] < lip_floor:
                 params["Губы"] = lip_floor
 
@@ -3944,7 +4001,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     has_skin_defects = any(sw in low_txt for sw in skin_defect_words)
 
     if not has_skin_defects:
-        clean_skin_floor = round(min(7.8, max(6.8, harmony_ref)), 1)
+        clean_skin_floor = round(min(7.6, max(6.6, harmony_ref)), 1)
         if "Текстура кожи" in params and params["Текстура кожи"] < clean_skin_floor:
             params["Текстура кожи"] = clean_skin_floor
         if "Тон кожи" in params and params["Тон кожи"] < clean_skin_floor:
@@ -3996,6 +4053,9 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         final_raw = max(score_all, score_nc)
     else:
         final_raw = score_all
+
+    if core_avg < 6.8 and final_raw > core_avg + 0.35:
+        final_raw = core_avg + 0.35
 
     if final_raw > 8.5:
         final_raw = 8.5 + (final_raw - 8.5) * 0.35
