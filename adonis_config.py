@@ -3,10 +3,10 @@ import re
 
 SCALE_MAX = 10.0
 
-CACHE_VERSION = "v31_anti_hypnosis_3d"
+CACHE_VERSION = "v32_honest_symmetry_3d"
 PROFILE_CACHE_VERSION = "v15_profile_scale10"
 
-FEMALE_CACHE_VERSION = "v16_female_anti_hypnosis_3d"
+FEMALE_CACHE_VERSION = "v17_female_honest_symmetry_3d"
 FEMALE_PROFILE_CACHE_VERSION = "v9_fprofile_scale10"
 
 PHOTO_HASH_RE = re.compile(r"^(?:wp[0-9a-f]{30}|[pw][0-9a-f]{31}|[0-9a-f]{32})$")
@@ -732,15 +732,15 @@ def compute_geometry_biometric_score(
     elif weak_cnt >= 2:
         base -= 0.18 * (weak_cnt - 1)
 
-    sym = float(symmetry_pct or 90.0)
-    if sym >= 96.0:
-        base += 0.25
-    elif sym >= 93.0:
-        base += 0.12
-    elif sym < 84.0:
+    sym = float(symmetry_pct or 85.0)
+    if sym >= 93.0:
+        base += 0.28
+    elif sym >= 89.0:
+        base += 0.14
+    elif sym < 78.0:
         base -= 0.55
-    elif sym < 88.0:
-        base -= 0.22
+    elif sym < 83.0:
+        base -= 0.25
 
     if upper_to_mid is not None:
         utm = float(upper_to_mid)
@@ -781,7 +781,7 @@ def build_adult_prompt(geom_block_text, gender="m"):
     visual_addon = (
         "\n\nДОПОЛНИТЕЛЬНО В КОНЦЕ ЧАСТИ 1 (строго перед ===SPLIT===) ДОБАВЬ ВИЗУАЛЬНУЮ ОЦЕНКУ ПРОПОРЦИЙ:\n"
         "Форма лица: [одно слово: Овальное / Прямоугольное / Квадратное / Круглое / Ромбовидное / Сердцевидное / Вытянутое]\n"
-        "Симметрия: [число от 75 до 96]%\n"
+        "Симметрия: [число от 70 до 96]%\n"
         "Для каждой из 10 метрик ниже укажи строго один статус (Идеал / Близко к идеалу / В норме / Зона роста / Далеко от идеала):\n"
         f"{prop_lines}"
     )
