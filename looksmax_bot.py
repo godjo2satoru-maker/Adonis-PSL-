@@ -3228,8 +3228,7 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
     }
 
     yaw_abs = abs(float(yaw_deg))
-    yaw_x_weight = 0.55 if yaw_abs > 7.0 else (0.75 if yaw_abs > 3.5 else 0.95)
-    yaw_relief = min(0.018, max(0.0, (yaw_abs - 2.5) * 0.0014))
+    yaw_x_weight = max(0.72, 1.0 - max(0.0, yaw_abs - 3.0) * 0.015)
 
     zone_scores = {}
     for zname, pairs in zone_pairs.items():
@@ -3240,20 +3239,37 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
             dl = abs(mid_x - lx)
             dr = abs(rx - mid_x)
             err_x = abs(dl - dr) / scale * yaw_x_weight
-            err_y = abs(ly - ry) / scale * 1.18
-            err_total = max(0.0, math.hypot(err_x, err_y) - yaw_relief)
+            err_y = abs(ly - ry) / scale * 1.20
+            err_total = math.hypot(err_x, err_y)
             z_errs.append(err_total)
-        z_mean = float(np.mean(z_errs)) if z_errs else 0.03
-        z_pct = max(72.0, min(98.5, 100.0 - z_mean * 215.0))
+        if z_errs:
+            z_mean = float(np.mean(z_errs))
+            z_p80 = float(np.percentile(z_errs, 80))
+            z_comb = 0.6 * z_mean + 0.4 * z_p80
+        else:
+            z_comb = 0.03
+        z_pct = max(68.0, min(97.0, 100.0 - z_comb * 430.0))
         zone_scores[zname] = round(z_pct, 1)
+
+    axis_x = (aligned_pts[10][0] + aligned_pts[168][0]) * 0.5
+    mouth_cx = (aligned_pts[0][0] + aligned_pts[17][0]) * 0.5
+    nose_yaw_tol = min(0.014, yaw_abs * 0.0011)
+    dev_nose = max(0.0, abs(aligned_pts[1][0] - axis_x) / scale - nose_yaw_tol) * yaw_x_weight
+    dev_phil = abs(aligned_pts[2][0] - axis_x) / scale * yaw_x_weight
+    dev_mouth = abs(mouth_cx - axis_x) / scale * yaw_x_weight
+    dev_chin = abs(aligned_pts[152][0] - axis_x) / scale * yaw_x_weight
+    axis_dev = 0.30 * dev_nose + 0.15 * dev_phil + 0.25 * dev_mouth + 0.30 * dev_chin
+    axis_peak = max(dev_nose, dev_phil, dev_mouth, dev_chin)
+    axis_metric = 0.6 * axis_dev + 0.4 * axis_peak
+    axis_penalty = min(12.0, max(0.0, axis_metric - 0.007) * 200.0)
 
     overall = (
         zone_scores["eyes"] * 0.34
         + zone_scores["brows"] * 0.18
         + zone_scores["nose_mouth"] * 0.22
         + zone_scores["contour"] * 0.26
-    )
-    overall = round(max(72.0, min(98.5, overall)), 1)
+    ) - axis_penalty
+    overall = round(max(70.0, min(97.0, overall)), 1)
     return overall, zone_scores
 
 
@@ -3526,13 +3542,13 @@ def format_geometry_for_prompt(geom):
         "(ТОЛЬКО СЫРЫЕ ЦИФРЫ БЕЗ ОЦЕНОК — ОНИ НЕ ОТРАЖАЮТ 3D-РЕЛЬЕФ КОСТЕЙ, HOODING ГЛАЗ И ВПАЛОСТЬ ЩЁК, ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ):",
         f"- Предварительная 2D-форма лица: {geom.get('face_shape', 'Овальное')}",
         f"- Поза головы: yaw {geom.get('yaw_deg', 0):+.1f}°, pitch {geom.get('pitch_deg', 0):+.1f}°",
-        f"- 18-парная 2D-симметрия: {geom.get('symmetry_pct', 90.0):.1f}%",
+        f"- 18-парная 2D-симметрия: {geom.get('symmetry_pct', 85.0):.1f}%",
     ]
     sz = geom.get("symmetry_zones") or {}
     if sz:
         lines.append(
-            f"  (глаза {sz.get('eyes', 90):.0f}%, брови {sz.get('brows', 90):.0f}%, "
-            f"нос/рот {sz.get('nose_mouth', 90):.0f}%, контур {sz.get('contour', 90):.0f}%)"
+            f"  (глаза {sz.get('eyes', 85):.0f}%, брови {sz.get('brows', 85):.0f}%, "
+            f"нос/рот {sz.get('nose_mouth', 85):.0f}%, контур {sz.get('contour', 85):.0f}%)"
         )
     if geom.get("eye_aspect_ratio") is not None:
         lines.append(
@@ -3783,8 +3799,8 @@ def _format_full_breakdown(part2, geom=None):
             if sz:
                 bio_lines.append(
                     f"• 3D-симметрия: {sym:.1f}% "
-                    f"(глаза {sz.get('eyes', 90):.0f}%, брови {sz.get('brows', 90):.0f}%, "
-                    f"нос/рот {sz.get('nose_mouth', 90):.0f}%, контур {sz.get('contour', 90):.0f}%)"
+                    f"(глаза {sz.get('eyes', 85):.0f}%, брови {sz.get('brows', 85):.0f}%, "
+                    f"нос/рот {sz.get('nose_mouth', 85):.0f}%, контур {sz.get('contour', 85):.0f}%)"
                 )
             else:
                 bio_lines.append(f"• 3D-симметрия: {sym:.1f}%")
@@ -3900,7 +3916,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
 
     if geom and "Брови" in params and "Гармония" in params:
         brow_metric = geom_metrics_by_name.get("Бровь к глазу")
-        brow_sym = float((geom.get("symmetry_zones") or {}).get("brows", 90.0))
+        brow_sym = float((geom.get("symmetry_zones") or {}).get("brows", 85.0))
         weak_brow_words = (
             "редкие брови",
             "слабые брови",
@@ -3911,7 +3927,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         if (
             brow_metric
             and brow_metric.get("status") in ("Идеал", "Близко к идеалу")
-            and brow_sym >= 86.0
+            and brow_sym >= 83.0
             and not any(wb in low_txt for wb in weak_brow_words)
         ):
             brow_floor = round(
@@ -4480,22 +4496,23 @@ def render_result_card(
     row_step = 47 if len(ordered_keys) >= 13 else 50
     ry = 462
     f_num = get_font(15, bold=True)
+    f_sym_num = get_font(14, bold=True)
     for key in ordered_keys:
         if key == "__SYMMETRY__":
-            f_lbl = _fit_font(draw, "Симметрия", 148, 14, min_size=11, bold=False)
+            f_lbl = _fit_font(draw, "Симметрия", 142, 14, min_size=11, bold=False)
             draw.text((50, ry + 2), "Симметрия", font=f_lbl, fill=(226, 232, 240, 255))
             if sym_pct is not None:
-                s_col = (52, 211, 153, 255) if sym_pct >= 93.0 else ((76, 141, 255, 255) if sym_pct >= 87.0 else (245, 158, 11, 255))
-                draw.text((200, ry + 2), f"{sym_pct:.0f}%", font=f_num, fill=s_col)
+                s_col = (52, 211, 153, 255) if sym_pct >= 89.0 else ((76, 141, 255, 255) if sym_pct >= 83.0 else (245, 158, 11, 255))
+                draw.text((196, ry + 3), f"{sym_pct:.1f}%", font=f_sym_num, fill=s_col)
                 s_lbl, s_tone = (
                     ("Идеал", "green")
-                    if sym_pct >= 94.5
-                    else (("Высокая", "green") if sym_pct >= 90.0 else (("В норме", "blue") if sym_pct >= 85.0 else ("Зона роста", "amber")))
+                    if sym_pct >= 93.0
+                    else (("Высокая", "green") if sym_pct >= 89.0 else (("В норме", "blue") if sym_pct >= 83.0 else ("Зона роста", "amber")))
                 )
                 pb, pbd, pfg = _tone_palette(s_tone)
                 _pill_card(draw, 260, ry, 148, 24, s_lbl, get_font(11, bold=True), pb, pbd, pfg, base_size=11, bold=True)
             else:
-                draw.text((200, ry + 2), "—", font=f_num, fill=MUTED)
+                draw.text((204, ry + 2), "—", font=f_num, fill=MUTED)
         else:
             val = float(params.get(key, final_score))
             f_lbl = _fit_font(draw, key, 148, 14, min_size=10, bold=False)
