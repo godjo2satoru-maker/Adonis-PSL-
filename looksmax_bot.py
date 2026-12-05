@@ -1,5 +1,6 @@
 import base64
 import gc
+import hashlib
 import html
 import io
 import itertools
@@ -185,16 +186,26 @@ crypto_client = CryptoPayClient(CRYPTOBOT_TOKEN, testnet=CRYPTOBOT_TESTNET)
 
 _RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
+if CHANNEL_URL.lower().startswith("t.me/"):
+    CHANNEL_URL = "https://" + CHANNEL_URL
 
-if _RAW_CHANNEL_ID.startswith(("https://t.me/", "http://t.me/", "t.me/")):
-    _ch_slug = _RAW_CHANNEL_ID.split("t.me/", 1)[1].strip("/").split("?", 1)[0]
-    if _ch_slug.startswith("+") or _ch_slug.startswith("joinchat"):
+if _RAW_CHANNEL_ID.lower().startswith(("https://t.me/", "http://t.me/", "t.me/")):
+    _ch_slug = (
+        re.split(r"t\.me/", _RAW_CHANNEL_ID, maxsplit=1, flags=re.IGNORECASE)[1]
+        .strip("/")
+        .split("?", 1)[0]
+    )
+    if _ch_slug.startswith("+") or _ch_slug.lower().startswith("joinchat"):
         print(
             "[ENV] ВНИМАНИЕ: в CHANNEL_ID указана invite-ссылка. "
             "Для приватного канала укажи числовой ID (-100...) в CHANNEL_ID, а ссылку — в CHANNEL_URL."
         )
         if not CHANNEL_URL:
-            CHANNEL_URL = _RAW_CHANNEL_ID
+            CHANNEL_URL = (
+                "https://" + _RAW_CHANNEL_ID
+                if _RAW_CHANNEL_ID.lower().startswith("t.me/")
+                else _RAW_CHANNEL_ID
+            )
         CHANNEL_ID = ""
     elif _ch_slug:
         CHANNEL_ID = f"@{_ch_slug}"
@@ -463,18 +474,38 @@ def parse_chat_id_for_api(chat_id_str):
     return s
 
 
+def normalize_tg_url(raw_url):
+    u = (raw_url or "").strip()
+    if not u:
+        return ""
+    low = u.lower()
+    if low.startswith("t.me/"):
+        return "https://" + u
+    if low.startswith("telegram.me/"):
+        return "https://" + u
+    return u
+
+
 def normalize_sponsor_chat_id(raw):
     s = (raw or "").strip()
     if not s:
         return ""
-    if s.startswith(("https://t.me/", "http://t.me/", "t.me/")):
-        slug = s.split("t.me/", 1)[1].strip("/").split("?", 1)[0]
-        if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
-            return f"@{slug}"
+    low = s.lower()
+    if low.startswith(("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/")):
+        if "?" in s:
+            return ""
+        slug = re.split(r"(?:t|telegram)\.me/", s, maxsplit=1, flags=re.IGNORECASE)[1].strip("/")
+        if "/" in slug:
+            return ""
+        if slug and not slug.startswith("+") and not slug.lower().startswith("joinchat"):
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", slug):
+                return f"@{slug}"
         return ""
-    if s.startswith("@") and len(s) > 1:
-        return s
-    if (s.startswith("-") and s[1:].isdigit()) or s.isdigit():
+    if s.startswith("@"):
+        if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", s):
+            return s
+        return ""
+    if s.startswith("-") and s[1:].isdigit() and len(s) >= 6:
         return s
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", s):
         return f"@{s}"
@@ -486,8 +517,7 @@ def _is_main_channel_configured():
         return False
     valid_id = (
         CHANNEL_ID.startswith("@")
-        or (CHANNEL_ID.startswith("-") and CHANNEL_ID[1:].isdigit())
-        or CHANNEL_ID.isdigit()
+        or (CHANNEL_ID.startswith("-") and CHANNEL_ID[1:].isdigit() and len(CHANNEL_ID) >= 6)
     )
     return bool(valid_id and (CHANNEL_URL or CHANNEL_ID.startswith("@")))
 
@@ -498,7 +528,7 @@ def get_channel_chat_id():
 
 def get_channel_url():
     if CHANNEL_URL:
-        return CHANNEL_URL
+        return normalize_tg_url(CHANNEL_URL)
     if CHANNEL_ID.startswith("@"):
         return f"https://t.me/{CHANNEL_ID.lstrip('@')}"
     return ""
@@ -518,6 +548,7 @@ def get_required_bonus_channels():
                 "url": get_channel_url(),
                 "title": "Основной канал",
                 "is_main": True,
+                "link_only": False,
             }
         )
     with _sponsors_lock:
@@ -527,17 +558,25 @@ def get_required_bonus_channels():
         if cid_low in seen:
             continue
         seen.add(cid_low)
+        is_link_only = sp["chat_id"].startswith("link:")
         channels.append(
             {
                 "id": sp["id"],
                 "chat_id": sp["chat_id"],
-                "api_chat_id": parse_chat_id_for_api(sp["chat_id"]),
-                "url": sp["url"],
+                "api_chat_id": None if is_link_only else parse_chat_id_for_api(sp["chat_id"]),
+                "url": normalize_tg_url(sp["url"]),
                 "title": sp["title"],
                 "is_main": False,
+                "link_only": is_link_only,
             }
         )
     return channels
+
+
+def get_link_sponsors_signature():
+    channels = get_required_bonus_channels()
+    link_ids = sorted(str(ch["id"]) for ch in channels if ch.get("link_only"))
+    return ",".join(link_ids)
 
 
 def is_channel_bonus_enabled():
@@ -603,8 +642,11 @@ def get_bot_username():
 def get_support_url():
     contact = ADMIN_CONTACT.strip()
     if contact:
-        if contact.startswith(("http://", "https://", "tg://")):
+        low_c = contact.lower()
+        if low_c.startswith(("http://", "https://", "tg://")):
             return contact
+        if low_c.startswith(("t.me/", "telegram.me/")):
+            return f"https://{contact}"
         return f"https://t.me/{contact.lstrip('@')}"
 
     if not ADMIN_IDS:
@@ -824,6 +866,7 @@ def init_db():
                 active_promo TEXT DEFAULT '',
                 ref_milestone_claimed INTEGER DEFAULT 0,
                 channel_bonus_claimed INTEGER DEFAULT 0,
+                op_confirmed_sig TEXT DEFAULT '',
                 gender TEXT DEFAULT 'm',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -1420,7 +1463,7 @@ def load_sponsors_from_db():
                 {
                     "id": int(row[0]),
                     "chat_id": row[1],
-                    "url": row[2],
+                    "url": normalize_tg_url(row[2]),
                     "title": row[3],
                     "is_active": int(row[4]),
                 }
@@ -1446,26 +1489,34 @@ def get_all_sponsors_db():
         {
             "id": int(row[0]),
             "chat_id": row[1],
-            "url": row[2],
+            "url": normalize_tg_url(row[2]),
             "title": row[3],
             "is_active": int(row[4]),
+            "link_only": str(row[1] or "").startswith("link:"),
         }
         for row in rows
     ]
 
 
 def add_sponsor_db(chat_id, url, title):
-    cid = normalize_sponsor_chat_id(chat_id)
+    clean_url = normalize_tg_url(url)
+    cid = normalize_sponsor_chat_id(chat_id) if chat_id else ""
+
     if not cid:
-        raise ValueError("Некорректный ID или @username канала.")
-    clean_url = (url or "").strip()
-    if clean_url.startswith("t.me/"):
-        clean_url = "https://" + clean_url
-    if not clean_url and cid.startswith("@"):
-        clean_url = f"https://t.me/{cid.lstrip('@')}"
-    if not clean_url.startswith(("https://t.me/", "http://t.me/")):
-        raise ValueError("Укажи корректную ссылку https://t.me/... для приватного канала.")
-    clean_title = (title or "").strip()[:64] or cid
+        raw_cid = normalize_tg_url(str(chat_id or "").strip())
+        if not clean_url and raw_cid.lower().startswith(("https://", "http://")):
+            clean_url = raw_cid
+        if not clean_url.lower().startswith(("https://", "http://")):
+            raise ValueError("Укажи @channel, ID (-100...) или корректную ссылку https://t.me/...")
+        cid = "link:" + hashlib.md5(clean_url.encode("utf-8")).hexdigest()[:10]
+    else:
+        if not clean_url and cid.startswith("@"):
+            clean_url = f"https://t.me/{cid.lstrip('@')}"
+        if not clean_url.lower().startswith(("https://", "http://")):
+            raise ValueError("Для приватного канала укажи ссылку https://t.me/...")
+
+    default_title = "Канал спонсора" if cid.startswith("link:") else cid
+    clean_title = (title or "").strip()[:64] or default_title
     with db_conn() as conn:
         c = conn.cursor()
         c.execute("SELECT id FROM sponsors WHERE LOWER(chat_id) = LOWER(?)", (cid,))
@@ -1487,16 +1538,20 @@ def add_sponsor_db(chat_id, url, title):
 
 
 def delete_sponsor_db(identifier):
-    raw = str(identifier or "").strip()
+    raw = str(identifier or "").strip().lstrip("№" + chr(35))
     if not raw:
         return False
+    raw_url = normalize_tg_url(raw)
     with db_conn() as conn:
         c = conn.cursor()
         if raw.isdigit() and len(raw) <= 6:
             c.execute("DELETE FROM sponsors WHERE id = ?", (int(raw),))
         else:
             norm = normalize_sponsor_chat_id(raw) or raw
-            c.execute("DELETE FROM sponsors WHERE LOWER(chat_id) = LOWER(?)", (norm,))
+            c.execute(
+                "DELETE FROM sponsors WHERE LOWER(chat_id) = LOWER(?) OR LOWER(url) = LOWER(?) OR LOWER(url) = LOWER(?)",
+                (norm, raw, raw_url),
+            )
         deleted = c.rowcount > 0
     if deleted:
         load_sponsors_from_db()
@@ -1504,9 +1559,10 @@ def delete_sponsor_db(identifier):
 
 
 def toggle_sponsor_active_db(identifier, is_active):
-    raw = str(identifier or "").strip()
+    raw = str(identifier or "").strip().lstrip("№" + chr(35))
     if not raw:
         return False
+    raw_url = normalize_tg_url(raw)
     val = 1 if is_active else 0
     with db_conn() as conn:
         c = conn.cursor()
@@ -1514,7 +1570,10 @@ def toggle_sponsor_active_db(identifier, is_active):
             c.execute("UPDATE sponsors SET is_active = ? WHERE id = ?", (val, int(raw)))
         else:
             norm = normalize_sponsor_chat_id(raw) or raw
-            c.execute("UPDATE sponsors SET is_active = ? WHERE LOWER(chat_id) = LOWER(?)", (val, norm))
+            c.execute(
+                "UPDATE sponsors SET is_active = ? WHERE LOWER(chat_id) = LOWER(?) OR LOWER(url) = LOWER(?) OR LOWER(url) = LOWER(?)",
+                (val, norm, raw, raw_url),
+            )
         updated = c.rowcount > 0
     if updated:
         load_sponsors_from_db()
@@ -1550,6 +1609,7 @@ def ensure_user_columns():
             ("active_promo", "TEXT DEFAULT ''"),
             ("ref_milestone_claimed", "INTEGER DEFAULT 0"),
             ("channel_bonus_claimed", "INTEGER DEFAULT 0"),
+            ("op_confirmed_sig", "TEXT DEFAULT ''"),
             ("gender", "TEXT DEFAULT 'm'"),
         ]
         for col, col_def in migrations:
@@ -1575,14 +1635,14 @@ def ensure_user_columns():
             SET pro_source = (
                 SELECT plan_id FROM stars_payments
                 WHERE stars_payments.user_id = users.user_id
-                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                  AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
                 ORDER BY created_at DESC LIMIT 1
             )
             WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
               AND EXISTS (
                   SELECT 1 FROM stars_payments
                   WHERE stars_payments.user_id = users.user_id
-                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                    AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
               )
             """
         )
@@ -1593,7 +1653,7 @@ def ensure_user_columns():
                 SELECT plan_id FROM crypto_payments
                 WHERE crypto_payments.user_id = users.user_id
                   AND status = 'paid'
-                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                  AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
                 ORDER BY paid_at DESC LIMIT 1
             )
             WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
@@ -1601,7 +1661,7 @@ def ensure_user_columns():
                   SELECT 1 FROM crypto_payments
                   WHERE crypto_payments.user_id = users.user_id
                     AND status = 'paid'
-                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                    AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
               )
             """
         )
@@ -1612,7 +1672,7 @@ def ensure_user_columns():
                 SELECT plan_id FROM payment_requests
                 WHERE payment_requests.user_id = users.user_id
                   AND status = 'approved'
-                  AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                  AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
                 ORDER BY id DESC LIMIT 1
             )
             WHERE COALESCE(pro_tier, 0) > 0 AND COALESCE(pro_source, '') = ''
@@ -1620,7 +1680,7 @@ def ensure_user_columns():
                   SELECT 1 FROM payment_requests
                   WHERE payment_requests.user_id = users.user_id
                     AND status = 'approved'
-                    AND plan_id IN ('pro7', 'pro30', 'pro180', 'pro_life')
+                    AND plan_id IN ('pro24h', 'pro7', 'pro14', 'pro30', 'pro180', 'pro_life')
               )
             """
         )
@@ -1748,8 +1808,27 @@ def set_user_gender(user_id, gender):
     return g
 
 
+def get_user_op_confirmed_sig(user_id):
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(op_confirmed_sig, '') FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+    return (row[0] or "").strip() if row else ""
+
+
+def set_user_op_confirmed_sig(user_id, sig):
+    ensure_user(user_id)
+    with db_conn() as conn:
+        conn.cursor().execute(
+            "UPDATE users SET op_confirmed_sig = ? WHERE user_id = ?",
+            (str(sig or "").strip(), user_id),
+        )
+
+
 PRO_SOURCE_LABELS = {
+    "pro24h": "💳 куплен (сутки)",
     "pro7": "💳 куплен (неделя)",
+    "pro14": "💳 куплен (14 дней)",
     "pro30": "💳 куплен (месяц)",
     "pro180": "💳 куплен (6 мес.)",
     "pro_life": "💎 куплен (навсегда)",
@@ -1898,7 +1977,7 @@ def credit_referral_on_first_scan(user_id):
         cur_source = (ref_row[5] or "").strip().lower()
 
         with _plans_lock:
-            paid_sources = {"pro7", "pro30", "pro180"} | set(PLANS.keys())
+            paid_sources = {"pro24h", "pro7", "pro14", "pro30", "pro180"} | set(PLANS.keys())
         had_active_paid = (
             cur_tier in (1, 3)
             and cur_until > now
@@ -2090,7 +2169,7 @@ def get_user_access(user_id):
             pro_tier = 0
             pro_until = 0
             cursor.execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0 WHERE user_id = ?",
                 (user_id,),
             )
 
@@ -2185,7 +2264,7 @@ def grant_pro_seconds_to_user(user_id, duration_sec, source="admin", tier=1, dai
             final_dl = dl
 
         with _plans_lock:
-            paid_sources = {"pro7", "pro30", "pro180"} | set(PLANS.keys())
+            paid_sources = {"pro24h", "pro7", "pro14", "pro30", "pro180"} | set(PLANS.keys())
         keep_paid = is_active_timed and cur_source in paid_sources and source in ("ref", "promo", "admin")
         final_source = cur_source if keep_paid else source
 
@@ -5045,6 +5124,72 @@ def split_long_html(text, limit=3900):
     return chunks
 
 
+def check_user_required_subscriptions(user_id, bypass_staff=True, require_link_confirm=True):
+    if bypass_staff and is_staff(user_id):
+        return True, [], []
+    channels = get_required_bonus_channels()
+    if not channels:
+        return True, [], []
+
+    link_sig = get_link_sponsors_signature()
+    link_confirmed = (not link_sig) or (get_user_op_confirmed_sig(user_id) == link_sig)
+
+    missing = []
+    failed = []
+    for ch in channels:
+        if ch.get("link_only"):
+            if require_link_confirm and not link_confirmed:
+                missing.append(ch)
+            continue
+        try:
+            member = bot.get_chat_member(ch["api_chat_id"], user_id)
+            if member.status not in ("member", "administrator", "creator"):
+                missing.append(ch)
+        except Exception as e:
+            err_low = str(e).lower()
+            if "user not found" in err_low:
+                missing.append(ch)
+            else:
+                log_error(f"check_sub({user_id}, {ch['chat_id']}): {e}")
+                failed.append(ch)
+
+    return len(missing) == 0, missing, failed
+
+
+def build_op_gate_screen(missing_channels=None):
+    channels = missing_channels if missing_channels else get_required_bonus_channels()
+    kb = InlineKeyboardMarkup(row_width=1)
+    for ch in channels:
+        btn_lbl = f"📢 {ch['title']}" if len(channels) > 1 else f"📢 Подписаться: {ch['title']}"
+        kb.add(InlineKeyboardButton(btn_lbl[:60], url=ch["url"]))
+    kb.add(InlineKeyboardButton("✅ Я подписался — проверить", callback_data="op:check"))
+
+    if len(channels) == 1:
+        ch_part = f"Подпишись на канал <b>{html.escape(channels[0]['title'])}</b> по кнопке ниже."
+    else:
+        ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in channels)
+        ch_part = f"Подпишись на каналы ({len(channels)} шт.):\n{ch_list}"
+
+    text = (
+        "<b>🔒 Обязательная подписка для анализа</b>\n\n"
+        f"{ch_part}\n\n"
+        "После подписки нажми <b>«✅ Я подписался — проверить»</b> и отправь фото заново.\n"
+        "<i>Скан не списан.</i>"
+    )
+    return text, kb
+
+
+def ensure_op_subscribed(chat_id, user_id):
+    ok, missing, _ = check_user_required_subscriptions(
+        user_id, bypass_staff=True, require_link_confirm=True
+    )
+    if ok:
+        return True
+    t, kb = build_op_gate_screen(missing)
+    safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
+    return False
+
+
 def get_user_priority(user_id, pro_tier):
     if is_staff(user_id) or pro_tier == 2:
         return 0
@@ -5164,7 +5309,7 @@ def build_battle_prompt_screen(gender="m", has_first=False):
 def build_channel_bonus_screen():
     channels = get_required_bonus_channels()
     kb = InlineKeyboardMarkup(row_width=1)
-    for idx, ch in enumerate(channels, start=1):
+    for ch in channels:
         btn_lbl = f"📢 {ch['title']}" if len(channels) > 1 else f"📢 Подписаться: {ch['title']}"
         kb.add(InlineKeyboardButton(btn_lbl[:60], url=ch["url"]))
     kb.add(InlineKeyboardButton("✅ Проверить подписку", callback_data="channel:check"))
@@ -6072,6 +6217,9 @@ def start_battle_job(chat_id, user_id, file_id_1, file_id_2, gender):
         )
         return
 
+    if not ensure_op_subscribed(chat_id, user_id):
+        return
+
     if not acquire_user(user_id):
         safe_send_message(chat_id, "⏳ Твой предыдущий запрос ещё обрабатывается. Подожди пару секунд.")
         return
@@ -6508,7 +6656,9 @@ def build_users_page_screen(page=1):
 
     total_pages = max(1, (total + per_page - 1) // per_page)
     short_tag = {
+        "pro24h": "[сутки]",
         "pro7": "[нед.]",
+        "pro14": "[14д]",
         "pro30": "[мес.]",
         "pro180": "[6м]",
         "pro_life": "[∞купл.]",
@@ -6598,9 +6748,12 @@ def build_mods_admin_screen():
 
 def build_sponsors_admin_screen():
     sponsors = get_all_sponsors_db()
-    lines = ["<b>🤝 Спонсоры и обязательная подписка (за +1 скан)</b>\n"]
+    lines = ["<b>🤝 Спонсоры и обязательная подписка (ОП)</b>\n"]
+    lines.append("<i>Без подписки на основной канал и активных спонсоров пользователи не смогут делать сканы.</i>\n")
     if _is_main_channel_configured():
         lines.append(f"📌 Основной канал (.env): <code>{html.escape(CHANNEL_ID)}</code>")
+        if CHANNEL_URL:
+            lines.append(f"   🔗 {html.escape(CHANNEL_URL)}")
     else:
         lines.append("📌 Основной канал (.env): <i>не задан</i>")
     lines.append("")
@@ -6611,22 +6764,27 @@ def build_sponsors_admin_screen():
         lines.append(f"<b>Спонсоры ({len(sponsors)}):</b>")
         for sp in sponsors:
             st = "✅" if sp["is_active"] else "⛔️"
+            if sp.get("link_only"):
+                mode_tag = "🔗 только ссылка"
+            else:
+                mode_tag = f"<code>{html.escape(sp['chat_id'])}</code>"
             lines.append(
-                f"{st} <b>№{sp['id']}</b> — <b>{html.escape(sp['title'])}</b> "
-                f"(<code>{html.escape(sp['chat_id'])}</code>)"
+                f"{st} <b>№{sp['id']}</b> — <b>{html.escape(sp['title'])}</b> ({mode_tag})\n"
+                f"   🔗 <code>{html.escape(sp['url'])}</code>"
             )
 
     lines.append(
-        "\n⚠️ <i>Бот должен быть добавлен администратором в каждый канал спонсора, иначе Telegram не даст проверить подписку.</i>\n\n"
-        "<b>Команды управления:</b>\n"
-        "• Публичный канал:\n"
-        "  <code>. добавить спонсора @channel Название канала</code>\n"
-        "• Приватный канал (ID и инвайт-ссылка):\n"
-        "  <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>\n"
-        "• Включить / отключить:\n"
-        "  <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>\n"
-        "• Удалить:\n"
-        "  <code>. удалить спонсора 1</code> (или <code>@channel</code>)"
+        "\n<b>Команды добавления (3 варианта):</b>\n"
+        "1. <b>Канал + спецссылка</b> (проверка подписки + учёт прихода у спонсора):\n"
+        "   <code>. добавить спонсора @channel https://t.me/+ссылка Название</code>\n"
+        "   <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>\n"
+        "2. <b>Обычный публичный канал:</b>\n"
+        "   <code>. добавить спонсора @channel Название</code>\n"
+        "3. <b>Просто спецссылка</b> (без ID и прав админа):\n"
+        "   <code>. добавить спонсора https://t.me/+ссылка Название</code>\n\n"
+        "<b>Управление:</b>\n"
+        "• <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>\n"
+        "• <code>. удалить спонсора 1</code> (или <code>@channel</code>)"
     )
 
     kb = InlineKeyboardMarkup(row_width=2)
@@ -6687,7 +6845,8 @@ def build_staff_help_text(user_id):
         txt += (
             "\n<b>Только для владельца:</b>\n"
             "• <code>. спонсоры</code> — список каналов ОП\n"
-            "• <code>. добавить спонсора @channel Название</code> (или <code>-100... https://t.me/+... Название</code>)\n"
+            "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название</code>\n"
+            "• <code>. добавить спонсора https://t.me/+ссылка Название</code> — просто ссылка\n"
             "• <code>. спонсор вкл|выкл №</code> / <code>. удалить спонсора №</code>\n"
             "• <code>. тарифы</code> — управление тарифами\n"
             "• <code>. добавить тариф id знач зв руб Название [лимит/д]</code>\n"
@@ -6951,48 +7110,80 @@ def handle_dot_staff_command(message):
             safe_send_message(
                 chat_id,
                 "Формат:\n"
-                "• Публичный: <code>. добавить спонсора @channel Название</code>\n"
-                "• Приватный: <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>",
+                "• Канал + спецссылка: <code>. добавить спонсора @channel https://t.me/+ссылка Название</code>\n"
+                "• Приватный + спецссылка: <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>\n"
+                "• Публичный канал: <code>. добавить спонсора @channel Название</code>\n"
+                "• Просто ссылка: <code>. добавить спонсора https://t.me/+ссылка Название</code>",
                 parse_mode="HTML",
             )
             return True
-        raw_cid = parts[2].strip()
+
+        raw_first = parts[2].strip()
         tail = parts[3:]
         url_arg = ""
-        if tail and tail[0].lower().startswith(("https://t.me/", "http://t.me/", "t.me/")):
-            url_arg = tail[0].strip()
-            tail = tail[1:]
-        title_arg = " ".join(tail).strip()
+        norm_cid = normalize_sponsor_chat_id(raw_first)
+        raw_first_url = normalize_tg_url(raw_first)
 
-        norm_cid = normalize_sponsor_chat_id(raw_cid)
-        if not norm_cid:
+        if norm_cid:
+            if tail and normalize_tg_url(tail[0]).lower().startswith(("https://", "http://")):
+                url_arg = normalize_tg_url(tail[0])
+                tail = tail[1:]
+        elif raw_first_url.lower().startswith(("https://", "http://")):
+            url_arg = raw_first_url
+        else:
             safe_send_message(
                 chat_id,
-                "⚠️ Укажи корректный <code>@username</code> канала или числовой ID (<code>-100...</code>).",
+                "⚠️ Укажи <code>@channel</code>, числовой ID (<code>-100...</code>) или ссылку <code>https://t.me/...</code>.",
                 parse_mode="HTML",
             )
             return True
 
-        chat_ok = False
-        try:
-            ch_info = bot.get_chat(parse_chat_id_for_api(norm_cid))
-            chat_ok = True
-            if not title_arg and getattr(ch_info, "title", ""):
-                title_arg = ch_info.title.strip()
-        except Exception:
+        title_arg = " ".join(tail).strip()
+
+        if norm_cid:
             chat_ok = False
+            try:
+                ch_info = bot.get_chat(parse_chat_id_for_api(norm_cid))
+                chat_ok = True
+                if not title_arg and getattr(ch_info, "title", ""):
+                    title_arg = ch_info.title.strip()
+            except Exception:
+                chat_ok = False
+
+            try:
+                sid = add_sponsor_db(norm_cid, url_arg, title_arg)
+                shown_url = url_arg or f"https://t.me/{norm_cid.lstrip('@')}"
+                warn = (
+                    ""
+                    if chat_ok
+                    else "\n\n⚠️ <i>Бот пока не видит этот канал — не забудь добавить бота администратором туда для проверки подписок!</i>"
+                )
+                mode_note = (
+                    "\n📊 <i>Кнопка ведёт по спецссылке (спонсор увидит приход), а бот проверяет реальную подписку.</i>"
+                    if url_arg
+                    else ""
+                )
+                safe_send_message(
+                    chat_id,
+                    f"✅ Спонсор <b>№{sid}</b> добавлен!\n"
+                    f"Канал: <b>{html.escape(title_arg or norm_cid)}</b> (<code>{html.escape(norm_cid)}</code>)\n"
+                    f"Ссылка: <code>{html.escape(shown_url)}</code>{mode_note}{warn}",
+                    parse_mode="HTML",
+                )
+            except Exception as err:
+                safe_send_message(chat_id, f"⚠️ Ошибка: {html.escape(str(err))}")
+            return True
 
         try:
-            sid = add_sponsor_db(norm_cid, url_arg, title_arg)
-            warn = (
-                ""
-                if chat_ok
-                else "\n\n⚠️ <i>Бот пока не видит этот канал — не забудь добавить бота администратором туда для проверки подписок!</i>"
-            )
+            sid = add_sponsor_db("", url_arg, title_arg)
             safe_send_message(
                 chat_id,
-                f"✅ Спонсор <b>№{sid}</b> добавлен!\n"
-                f"Канал: <b>{html.escape(title_arg or norm_cid)}</b> (<code>{html.escape(norm_cid)}</code>){warn}",
+                f"✅ Спонсор <b>№{sid}</b> добавлен (по спецссылке)!\n"
+                f"Название: <b>{html.escape(title_arg or 'Канал спонсора')}</b>\n"
+                f"Ссылка: <code>{html.escape(url_arg)}</code>\n\n"
+                "ℹ️ <i>Без ID канала бот не сможет проверить подписку через API, но покажет кнопку всем юзерам до подтверждения. "
+                "Если нужна строгая проверка подписки + учёт по спецссылке, добавляй в формате:</i>\n"
+                "<code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>",
                 parse_mode="HTML",
             )
         except Exception as err:
@@ -7000,7 +7191,7 @@ def handle_dot_staff_command(message):
         return True
 
     if low.startswith("удалить спонсора "):
-        arg = body[17:].strip().lstrip("№")
+        arg = body[17:].strip().lstrip("№" + chr(35))
         ok = delete_sponsor_db(arg)
         safe_send_message(
             chat_id,
@@ -7015,7 +7206,7 @@ def handle_dot_staff_command(message):
             safe_send_message(chat_id, "Формат: <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>", parse_mode="HTML")
             return True
         enable = parts[1].lower() == "вкл"
-        arg = parts[2].strip().lstrip("№")
+        arg = parts[2].strip().lstrip("№" + chr(35))
         ok = toggle_sponsor_active_db(arg, enable)
         safe_send_message(
             chat_id,
@@ -7689,6 +7880,40 @@ def handle_callbacks(call):
         send_main_menu(chat_id, uid, source_message=src_msg)
         return
 
+    if data == "op:check":
+        ok, missing, _ = check_user_required_subscriptions(
+            uid, bypass_staff=False, require_link_confirm=False
+        )
+        if not ok:
+            m_str = ", ".join(ch["title"] for ch in missing)[:130]
+            safe_answer_cb(
+                call.id,
+                f"Подпишись на: {m_str} и нажми «Проверить» ещё раз!",
+                show_alert=True,
+            )
+            t, kb = build_op_gate_screen(missing)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
+        link_sig = get_link_sponsors_signature()
+        if link_sig:
+            set_user_op_confirmed_sig(uid, link_sig)
+
+        bonus_note = ""
+        if is_channel_bonus_enabled() and not is_channel_bonus_claimed(uid):
+            if claim_channel_bonus(uid):
+                bonus_note = f"\n🎁 Дополнительно начислен бонус: <b>+{CHANNEL_SUB_BONUS} бесплатный скан</b>!"
+
+        safe_answer_cb(call.id, "Подписка подтверждена!", show_alert=True)
+        send_or_edit_screen(
+            chat_id,
+            "✅ <b>Подписка подтверждена!</b>\n"
+            f"Доступ к оценке открыт — можешь сразу отправить фото анфас или выбрать режим в меню.{bonus_note}",
+            reply_markup=build_main_menu_kb(uid),
+            source_message=src_msg,
+        )
+        return
+
     if data == "menu:home":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
@@ -7874,19 +8099,11 @@ def handle_callbacks(call):
             safe_answer_cb(call.id, "Бонус уже получен!", show_alert=True)
             return
 
-        missing = []
-        failed = []
-        for ch in channels:
-            try:
-                member = bot.get_chat_member(ch["api_chat_id"], uid)
-                if member.status not in ("member", "administrator", "creator"):
-                    missing.append(ch["title"])
-            except Exception as e:
-                log_error(f"channel:check({uid}, {ch['chat_id']}): {e}")
-                failed.append(ch["title"])
-
-        if missing:
-            m_str = ", ".join(missing)[:130]
+        ok, missing, failed = check_user_required_subscriptions(
+            uid, bypass_staff=False, require_link_confirm=False
+        )
+        if not ok:
+            m_str = ", ".join(ch["title"] for ch in missing)[:130]
             safe_answer_cb(
                 call.id,
                 f"Подпишись на: {m_str} и нажми ещё раз!",
@@ -7895,13 +8112,17 @@ def handle_callbacks(call):
             return
 
         if failed:
-            f_str = ", ".join(failed)[:110]
+            f_str = ", ".join(ch["title"] for ch in failed)[:110]
             safe_answer_cb(
                 call.id,
                 f"Не удалось проверить подписку ({f_str}). Попробуй через пару секунд.",
                 show_alert=True,
             )
             return
+
+        link_sig = get_link_sponsors_signature()
+        if link_sig:
+            set_user_op_confirmed_sig(uid, link_sig)
 
         if claim_channel_bonus(uid):
             safe_answer_cb(call.id, f"+{CHANNEL_SUB_BONUS} скан начислен!", show_alert=True)
@@ -8168,7 +8389,7 @@ def handle_callbacks(call):
             if len(parts) == 4 and parts[2].isdigit():
                 enable = parts[3] == "1"
                 ok = toggle_sponsor_active_db(parts[2], enable)
-                safe_answer_cb(call.id, "Спонсор включён" if enable else "Спонсор отключён" if ok else "Не найден")
+                safe_answer_cb(call.id, ("Спонсор включён" if enable else "Спонсор отключён") if ok else "Не найден")
                 t, kb = build_sponsors_admin_screen()
                 send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
                 return
@@ -8371,6 +8592,9 @@ def handle_media_messages(message):
     file_id, file_err = _extract_image_file_id(message)
     if file_err or not file_id:
         safe_send_message(chat_id, f"⚠️ {file_err or 'Пришли фото изображением.'}")
+        return
+
+    if not ensure_op_subscribed(chat_id, uid):
         return
 
     battle_item, battle_exp = get_awaiting_battle(uid)
