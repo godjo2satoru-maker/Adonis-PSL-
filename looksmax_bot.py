@@ -3542,7 +3542,7 @@ def format_geometry_for_prompt(geom):
         "(ТОЛЬКО СЫРЫЕ ЦИФРЫ БЕЗ ОЦЕНОК — ОНИ НЕ ОТРАЖАЮТ 3D-РЕЛЬЕФ КОСТЕЙ, HOODING ГЛАЗ И ВПАЛОСТЬ ЩЁК, ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ):",
         f"- Предварительная 2D-форма лица: {geom.get('face_shape', 'Овальное')}",
         f"- Поза головы: yaw {geom.get('yaw_deg', 0):+.1f}°, pitch {geom.get('pitch_deg', 0):+.1f}°",
-        f"- 18-парная 2D-симметрия: {geom.get('symmetry_pct', 86.0):.1f}%",
+        f"- 18-парная 2D-симметрия: {geom.get('symmetry_pct', 86.0):.1f}% (Симметрия 84–91% — нормальный уровень, включая моделей; НЕ снижай за это Гармонию и итоговый балл)",
     ]
     sz = geom.get("symmetry_zones") or {}
     if sz:
@@ -3901,8 +3901,10 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     bone_avg = sum(bone_vals) / len(bone_vals) if bone_vals else core_avg
 
     if "Гармония" in params:
-        if g == "f" and bone_avg <= 5.4:
+        if g == "f" and bone_avg <= 5.3:
             harm_cap = min(core_avg + 0.25, bone_avg + 0.35)
+        elif bone_avg <= 5.3:
+            harm_cap = core_avg + 0.25
         else:
             harm_cap = core_avg + 0.3
         if params["Гармония"] > harm_cap:
@@ -3911,12 +3913,19 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
         eff_bio = min(float(bio_score), core_avg + 0.4)
-        w_bio = 0.22 if g == "m" else 0.16
+        if core_avg >= 7.0:
+            w_bio = 0.08
+        else:
+            w_bio = 0.22 if g == "m" else 0.16
         params["Пропорции"] = round(
             max(1.0, min(SCALE_MAX, params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio)),
             1,
         )
-        if g == "m" and geom.get("fwhr_val") is not None and float(geom["fwhr_val"]) < 1.75:
+        if core_avg >= 7.0:
+            prop_floor = round(core_avg - 0.6, 1)
+            if params["Пропорции"] < prop_floor:
+                params["Пропорции"] = prop_floor
+        elif g == "m" and geom.get("fwhr_val") is not None and float(geom["fwhr_val"]) < 1.75:
             params["Пропорции"] = round(min(params["Пропорции"], 6.4), 1)
 
     geom_metrics_by_name = {m.get("name"): m for m in ((geom or {}).get("metrics") or [])}
@@ -3974,7 +3983,8 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and nm_mo.get("status") in ("Идеал", "Близко к идеалу", "В норме")
             and not any(bw in low_txt for bw in bad_nose_words)
         ):
-            nose_floor = round(min(7.0, max(5.0, harmony_ref - 0.7)), 1)
+            nose_cap = 7.4 if core_avg >= 7.0 else 7.0
+            nose_floor = round(min(nose_cap, max(5.0, harmony_ref - 0.7)), 1)
             if params["Нос"] < nose_floor:
                 params["Нос"] = nose_floor
 
@@ -3991,7 +4001,8 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and lip_m.get("status") in ("Идеал", "Близко к идеалу")
             and not any(bw in low_txt for bw in bad_lip_words)
         ):
-            lip_floor = round(min(7.0, max(5.0, harmony_ref - 0.7)), 1)
+            lip_cap = 7.4 if core_avg >= 7.0 else 7.0
+            lip_floor = round(min(lip_cap, max(5.0, harmony_ref - 0.7)), 1)
             if params["Губы"] < lip_floor:
                 params["Губы"] = lip_floor
 
@@ -4026,9 +4037,9 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
 
     if not has_skin_defects:
         if g == "f":
-            clean_skin_floor = round(min(7.0, max(5.8, harmony_ref)), 1)
+            clean_skin_floor = round(min(6.9, max(5.7, harmony_ref)), 1)
         else:
-            clean_skin_floor = round(min(7.2, max(6.0, harmony_ref)), 1)
+            clean_skin_floor = round(min(7.4, max(6.0, harmony_ref)), 1)
         if "Текстура кожи" in params and params["Текстура кожи"] < clean_skin_floor:
             params["Текстура кожи"] = clean_skin_floor
         if "Тон кожи" in params and params["Тон кожи"] < clean_skin_floor:
@@ -4081,10 +4092,11 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     else:
         final_raw = score_all
 
-    if g == "f" and bone_avg <= 5.4:
-        final_raw = min(final_raw, core_avg + 0.25, bone_avg + 0.45)
-    elif bone_avg <= 5.3 and final_raw > core_avg + 0.3:
-        final_raw = core_avg + 0.3
+    if bone_avg <= 5.3:
+        if g == "f":
+            final_raw = min(final_raw, core_avg + 0.3, bone_avg + 0.4)
+        else:
+            final_raw = min(final_raw, core_avg + 0.3)
     elif final_raw > core_avg + 0.35:
         final_raw = core_avg + 0.35
 
@@ -4726,6 +4738,23 @@ def safe_edit_text(text, chat_id, message_id, **kwargs):
         return None
 
 
+def send_or_edit_screen(chat_id, text, reply_markup=None, source_message=None, parse_mode="HTML"):
+    if source_message is not None and getattr(source_message, "content_type", "") == "text":
+        try:
+            return bot.edit_message_text(
+                text,
+                chat_id,
+                source_message.message_id,
+                parse_mode=parse_mode,
+                reply_markup=reply_markup,
+            )
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return source_message
+            log_error(f"send_or_edit_screen({chat_id}, {source_message.message_id}): {e}")
+    return safe_send_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
+
+
 def safe_delete_message(chat_id, message_id):
     try:
         bot.delete_message(chat_id, message_id)
@@ -4803,6 +4832,8 @@ def format_pro_status_line(user_id, free_limit, pro_tier, pro_until):
 
 
 def build_main_menu_kb(user_id):
+    g = get_user_gender(user_id)
+    scale_btn_lbl = "🔄 Шкала: 👩 Женская" if g == "f" else "🔄 Шкала: 👨 Мужская"
     kb = InlineKeyboardMarkup(row_width=2)
     kb.row(
         InlineKeyboardButton("📸 Анализ анфас", callback_data="menu:front"),
@@ -4812,6 +4843,7 @@ def build_main_menu_kb(user_id):
         InlineKeyboardButton("📐 Профиль (PRO)", callback_data="menu:profile_scan"),
         InlineKeyboardButton("💎 Купить / PRO", callback_data="menu:buy"),
     )
+    kb.row(InlineKeyboardButton(scale_btn_lbl, callback_data="toggle_g:home"))
     kb.row(
         InlineKeyboardButton("👤 Мой профиль", callback_data="menu:me"),
         InlineKeyboardButton("🤝 Бесплатный PRO", callback_data="menu:ref"),
@@ -4837,17 +4869,55 @@ def build_main_menu_kb(user_id):
     return kb
 
 
-def build_gender_pick_kb(mode, cur_gender="m"):
-    g = normalize_gender(cur_gender)
-    m_lbl = "✅ 👨 Мужчина" if g == "m" else "👨 Мужчина"
-    f_lbl = "✅ 👩 Женщина" if g == "f" else "👩 Женщина"
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.row(
-        InlineKeyboardButton(m_lbl, callback_data=f"pickg:{mode}:m"),
-        InlineKeyboardButton(f_lbl, callback_data=f"pickg:{mode}:f"),
+def build_front_prompt_screen(gender="m"):
+    g = normalize_gender(gender)
+    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
+    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
+    text = (
+        "<b>📸 Анализ лица анфас (500 точек)</b>\n\n"
+        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
+        "Отправь чёткое фото лица анфас (ровный свет, камера на уровне глаз, без очков и фильтров).\n\n"
+        "<i>💡 Фото анфас можно отправлять в этот чат в любой момент — заходить в меню не обязательно.</i>"
     )
-    kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return kb
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:front"))
+    kb.add(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
+    return text, kb
+
+
+def build_profile_prompt_screen(gender="m"):
+    g = normalize_gender(gender)
+    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
+    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
+    text = (
+        "<b>📐 Боковой профиль PRO</b>\n\n"
+        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
+        "Отправь чёткое фото строго <b>сбоку (90°)</b>, чтобы были видны подбородок, нос и линия челюсти."
+    )
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:profile"))
+    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
+    return text, kb
+
+
+def build_battle_prompt_screen(gender="m", has_first=False):
+    g = normalize_gender(gender)
+    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
+    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
+    if has_first:
+        step_line = "✅ <b>Фото №1 уже загружено!</b> Отправь <b>фото №2 (анфас)</b> для запуска баттла."
+    else:
+        step_line = "Отправь <b>2 фото анфас</b> (по очереди или сразу альбомом)."
+    text = (
+        "<b>⚔️ Баттл 1 на 1</b>\n\n"
+        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
+        f"{step_line}\n"
+        f"Стоимость: <b>{BATTLE_SCAN_COST} скана</b> (при ошибке возвращаются)."
+    )
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:battle"))
+    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
+    return text, kb
 
 
 def build_adult_confirm_kb():
@@ -4869,17 +4939,14 @@ def build_home_text(user_id):
         "• <b>Анализ анфас</b> — 500 точек, архетип и потенциал роста на шкале /10\n"
         "• <b>Баттл 1 на 1</b> — сравнение 2 фото по всем чертам с короной победителя\n"
         "• <b>Профиль и план роста (PRO)</b> — боковой профиль, подбор стрижки и план на 30 дней\n\n"
-        "<i>Можешь сразу отправить фото анфас или выбрать режим кнопками ниже 👇</i>"
+        "<i>Можешь сразу отправить фото анфас в чат или выбрать режим кнопками ниже 👇</i>"
     )
 
 
-def send_main_menu(chat_id, user_id, edit_msg_id=None):
+def send_main_menu(chat_id, user_id, source_message=None):
     text = build_home_text(user_id)
     kb = build_main_menu_kb(user_id)
-    if edit_msg_id:
-        safe_edit_text(text, chat_id, edit_msg_id, parse_mode="HTML", reply_markup=kb)
-    else:
-        safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    send_or_edit_screen(chat_id, text, reply_markup=kb, source_message=source_message)
 
 
 def build_buy_screen(user_id, tab="pro"):
@@ -5058,7 +5125,7 @@ def build_me_screen(user_id):
 
     kb = InlineKeyboardMarkup(row_width=2)
     other_g = "f" if gender == "m" else "m"
-    other_lbl = "👩 Переключить на Женскую" if other_g == "f" else "👨 Переключить на Мужскую"
+    other_lbl = "🔄 Переключить на 👩 Женскую" if other_g == "f" else "🔄 Переключить на 👨 Мужскую"
     kb.row(InlineKeyboardButton(other_lbl, callback_data=f"setg:{other_g}"))
     kb.row(
         InlineKeyboardButton("💎 Купить / PRO", callback_data="menu:buy"),
@@ -5091,18 +5158,27 @@ def build_scale_screen(gender="m"):
 
 def build_post_scan_kb(photo_hash, is_profile=False, viewer_is_staff=False):
     kb = InlineKeyboardMarkup(row_width=2)
-    kb.row(InlineKeyboardButton("📋 Подробный разбор", callback_data=f"detail:{photo_hash}"))
     if not is_profile:
         kb.row(
+            InlineKeyboardButton("📋 Подробный разбор", callback_data=f"detail:{photo_hash}"),
             InlineKeyboardButton("📈 План роста (PRO)", callback_data=f"growth:{photo_hash}"),
+        )
+        kb.row(
+            InlineKeyboardButton("📐 Профиль (PRO)", callback_data=f"prof_card:{photo_hash}"),
             InlineKeyboardButton("📤 Карточка для друга", callback_data=f"share:{photo_hash}"),
+        )
+        kb.row(
+            InlineKeyboardButton("⚔️ Баттл 1 на 1", callback_data="menu:battle"),
+            InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
+        )
+    else:
+        kb.row(InlineKeyboardButton("📋 Подробный разбор", callback_data=f"detail:{photo_hash}"))
+        kb.row(
+            InlineKeyboardButton("📸 Новый анфас", callback_data="menu:front"),
+            InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
         )
     if viewer_is_staff:
         kb.row(InlineKeyboardButton("🔄 Переоценить без кэша", callback_data=f"rerate:{photo_hash}"))
-    kb.row(
-        InlineKeyboardButton("⚔️ Баттл 1 на 1", callback_data="menu:battle"),
-        InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
-    )
     return kb
 
 
@@ -5802,11 +5878,8 @@ def _flush_battle_album(media_group_id):
         start_battle_job(chat_id, uid, files[0], files[1], gender)
     elif len(files) == 1:
         set_awaiting_battle(uid, gender=gender, msg1=files[0])
-        safe_send_message(
-            chat_id,
-            "✅ <b>Фото №1 получено!</b> Теперь отправь <b>фото №2</b> (анфас).",
-            parse_mode="HTML",
-        )
+        t, kb = build_battle_prompt_screen(gender, has_first=True)
+        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
 
 
 def on_crypto_invoice_paid(invoice_id, raw_item=None):
@@ -6935,13 +7008,9 @@ def cmd_battle(message):
         return
     clear_pending_modes(uid)
     g = get_user_gender(uid)
-    safe_send_message(
-        message.chat.id,
-        f"<b>⚔️ Баттл 1 на 1</b> (стоимость: {BATTLE_SCAN_COST} скана)\n\n"
-        "Выбери шкалу оценивания для обоих бойцов:",
-        parse_mode="HTML",
-        reply_markup=build_gender_pick_kb("battle", g),
-    )
+    set_awaiting_battle(uid, gender=g, msg1=None)
+    t, kb = build_battle_prompt_screen(g, has_first=False)
+    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
 
 
 @bot.message_handler(commands=["admin", "panel", "stats", "pro", "plans", "mods", "promos", "backup", "restore"])
@@ -7198,7 +7267,7 @@ def _run_broadcast_async(admin_id, chat_id, from_chat_id, msg_id):
 def handle_callbacks(call):
     uid = call.from_user.id
     chat_id = call.message.chat.id
-    msg_id = call.message.message_id
+    src_msg = call.message
     data = call.data or ""
     touch_user(call.from_user)
 
@@ -7213,59 +7282,83 @@ def handle_callbacks(call):
     if data == "adult:confirm":
         set_user_adult(uid)
         safe_answer_cb(call.id, "Возраст подтверждён!")
-        send_main_menu(chat_id, uid, edit_msg_id=msg_id)
+        send_main_menu(chat_id, uid, source_message=src_msg)
         return
 
     if data == "menu:home":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
-        send_main_menu(chat_id, uid, edit_msg_id=msg_id)
+        send_main_menu(chat_id, uid, source_message=src_msg)
         return
 
     if data == "menu:front":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
         g = get_user_gender(uid)
-        safe_edit_text(
-            "<b>📸 Анализ лица анфас (500 точек)</b>\n\nВыбери шкалу оценивания:",
-            chat_id,
-            msg_id,
-            parse_mode="HTML",
-            reply_markup=build_gender_pick_kb("front", g),
-        )
+        t, kb = build_front_prompt_screen(g)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
-    if data == "menu:profile_scan":
+    if data == "menu:profile_scan" or data.startswith("prof_card:"):
         clear_pending_modes(uid)
         _, pro_tier, _, _ = get_user_access(uid)
         if pro_tier <= 0 and not is_staff(uid):
             safe_answer_cb(call.id, "Анализ бокового профиля доступен только с подпиской PRO!", show_alert=True)
             t, kb = build_buy_screen(uid, tab="pro")
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
+        if data.startswith("prof_card:"):
+            ph = data.split(":", 1)[1]
+            if is_valid_photo_hash(ph):
+                g = "f" if is_female_hash(ph) else "m"
+                set_user_gender(uid, g)
+            else:
+                g = get_user_gender(uid)
+        else:
+            g = get_user_gender(uid)
         safe_answer_cb(call.id)
-        g = get_user_gender(uid)
-        safe_edit_text(
-            "<b>📐 Анализ бокового профиля (PRO)</b>\n\nВыбери шкалу оценивания:",
-            chat_id,
-            msg_id,
-            parse_mode="HTML",
-            reply_markup=build_gender_pick_kb("profile", g),
-        )
+        set_awaiting_profile(uid, gender=g)
+        t, kb = build_profile_prompt_screen(g)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:battle":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
         g = get_user_gender(uid)
-        safe_edit_text(
-            f"<b>⚔️ Баттл 1 на 1</b> (стоимость: {BATTLE_SCAN_COST} скана)\n\n"
-            "Выбери шкалу оценивания для обоих бойцов:",
-            chat_id,
-            msg_id,
-            parse_mode="HTML",
-            reply_markup=build_gender_pick_kb("battle", g),
-        )
+        set_awaiting_battle(uid, gender=g, msg1=None)
+        t, kb = build_battle_prompt_screen(g, has_first=False)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+        return
+
+    if data.startswith("toggle_g:"):
+        mode = data.split(":", 1)[1]
+        cur_g = get_user_gender(uid)
+        new_g = "f" if cur_g == "m" else "m"
+        set_user_gender(uid, new_g)
+        g_lbl = "👩 Женская" if new_g == "f" else "👨 Мужская"
+        safe_answer_cb(call.id, f"Шкала: {g_lbl}")
+        if mode == "front":
+            clear_pending_modes(uid)
+            t, kb = build_front_prompt_screen(new_g)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+        elif mode == "profile":
+            _, pro_tier, _, _ = get_user_access(uid)
+            if pro_tier <= 0 and not is_staff(uid):
+                t, kb = build_buy_screen(uid, tab="pro")
+                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+                return
+            set_awaiting_profile(uid, gender=new_g)
+            t, kb = build_profile_prompt_screen(new_g)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+        elif mode == "battle":
+            b_item, _ = get_awaiting_battle(uid)
+            msg1 = b_item.get("msg1") if b_item else None
+            set_awaiting_battle(uid, gender=new_g, msg1=msg1)
+            t, kb = build_battle_prompt_screen(new_g, has_first=bool(msg1))
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+        else:
+            send_main_menu(chat_id, uid, source_message=src_msg)
         return
 
     if data.startswith("pickg:"):
@@ -7275,39 +7368,23 @@ def handle_callbacks(call):
             set_user_gender(uid, g)
             g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
             safe_answer_cb(call.id, f"Выбрана {g_lbl} шкала")
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
             if mode == "front":
                 clear_pending_modes(uid)
-                safe_edit_text(
-                    f"<b>📸 Анализ анфас • {g_lbl} шкала</b>\n\n"
-                    "Отправь чёткое фото лица анфас (ровный свет, камера на уровне глаз, без очков и фильтров).",
-                    chat_id,
-                    msg_id,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
+                t, kb = build_front_prompt_screen(g)
+                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             elif mode == "profile":
+                _, pro_tier, _, _ = get_user_access(uid)
+                if pro_tier <= 0 and not is_staff(uid):
+                    t, kb = build_buy_screen(uid, tab="pro")
+                    send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+                    return
                 set_awaiting_profile(uid, gender=g)
-                safe_edit_text(
-                    f"<b>📐 Боковой профиль PRO • {g_lbl} шкала</b>\n\n"
-                    "Отправь чёткое фото строго <b>сбоку (90°)</b>, чтобы были видны подбородок, нос и линия челюсти.",
-                    chat_id,
-                    msg_id,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
+                t, kb = build_profile_prompt_screen(g)
+                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             elif mode == "battle":
                 set_awaiting_battle(uid, gender=g, msg1=None)
-                safe_edit_text(
-                    f"<b>⚔️ Баттл 1 на 1 • {g_lbl} шкала</b>\n\n"
-                    f"Отправь <b>2 фото анфас</b> (по очереди или сразу альбомом).\n"
-                    f"Стоимость: <b>{BATTLE_SCAN_COST} скана</b> (при ошибке возвращаются).",
-                    chat_id,
-                    msg_id,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
+                t, kb = build_battle_prompt_screen(g, has_first=False)
+                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data.startswith("setg:"):
@@ -7315,48 +7392,48 @@ def handle_callbacks(call):
         set_user_gender(uid, g)
         safe_answer_cb(call.id, "Шкала переключена!")
         t, kb = build_me_screen(uid)
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:buy":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
         t, kb = build_buy_screen(uid, tab="pro")
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data.startswith("buy:tab:"):
         tab = data.split(":", 2)[2]
         safe_answer_cb(call.id)
         t, kb = build_buy_screen(uid, tab=tab)
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:ref":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
         t, kb = build_ref_screen(uid)
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:me":
         clear_pending_modes(uid)
         safe_answer_cb(call.id)
         t, kb = build_me_screen(uid)
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:scale":
         safe_answer_cb(call.id)
         t, kb = build_scale_screen(get_user_gender(uid))
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data.startswith("scale:"):
         g = normalize_gender(data.split(":", 1)[1])
         safe_answer_cb(call.id)
         t, kb = build_scale_screen(g)
-        safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
         return
 
     if data == "menu:promo":
@@ -7365,12 +7442,11 @@ def handle_callbacks(call):
         safe_answer_cb(call.id)
         kb = InlineKeyboardMarkup()
         kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
-        safe_edit_text(
-            "<b>🎁 Ввод промокода</b>\n\nОтправь свой промокод текстовым сообщением:",
+        send_or_edit_screen(
             chat_id,
-            msg_id,
-            parse_mode="HTML",
+            "<b>🎁 Ввод промокода</b>\n\nОтправь свой промокод текстовым сообщением:",
             reply_markup=kb,
+            source_message=src_msg,
         )
         return
 
@@ -7385,14 +7461,13 @@ def handle_callbacks(call):
         kb.add(InlineKeyboardButton("📢 Подписаться на канал", url=get_channel_url()))
         kb.add(InlineKeyboardButton("✅ Проверить подписку", callback_data="channel:check"))
         kb.add(InlineKeyboardButton("⬅️ Назад", callback_data="menu:home"))
-        safe_edit_text(
+        send_or_edit_screen(
+            chat_id,
             f"<b>📢 Бонус +{CHANNEL_SUB_BONUS} бесплатный скан</b>\n\n"
             "1. Подпишись на наш канал по кнопке ниже\n"
             "2. Нажми «Проверить подписку» — скан зачислится мгновенно!",
-            chat_id,
-            msg_id,
-            parse_mode="HTML",
             reply_markup=kb,
+            source_message=src_msg,
         )
         return
 
@@ -7408,7 +7483,7 @@ def handle_callbacks(call):
             if member.status in ("member", "administrator", "creator"):
                 if claim_channel_bonus(uid):
                     safe_answer_cb(call.id, f"+{CHANNEL_SUB_BONUS} скан начислен!", show_alert=True)
-                    send_main_menu(chat_id, uid, edit_msg_id=msg_id)
+                    send_main_menu(chat_id, uid, source_message=src_msg)
                 else:
                     safe_answer_cb(call.id, "Бонус уже был получен.", show_alert=True)
             else:
@@ -7452,15 +7527,14 @@ def handle_callbacks(call):
             else ""
         )
         hit_note = " 🔥 ХИТ" if pid in HIT_PLAN_IDS else ""
-        safe_edit_text(
+        send_or_edit_screen(
+            chat_id,
             f"<b>{html.escape(plan['title'])}{hit_note}</b>\n\n"
             f"{html.escape(plan.get('desc') or '')}{promo_note}\n\n"
             f"Цена: <b>{pr['stars']} ⭐</b> или <b>{pr['rub']} ₽</b>\n"
             "Выбери удобный способ оплаты:",
-            chat_id,
-            msg_id,
-            parse_mode="HTML",
             reply_markup=kb,
+            source_message=src_msg,
         )
         return
 
@@ -7490,7 +7564,7 @@ def handle_callbacks(call):
             lines.append(f"• №{inv_id} — <b>{html.escape(t_name)}</b> ({rub_amt} ₽, осталось {format_time_left(exp_at)})")
             kb.add(InlineKeyboardButton(f"🔄 Проверить №{inv_id}", callback_data=f"crypto:check:{inv_id}"))
         kb.add(InlineKeyboardButton("⬅️ К тарифам", callback_data="buy:tab:pro"))
-        safe_edit_text("\n".join(lines), chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        send_or_edit_screen(chat_id, "\n".join(lines), reply_markup=kb, source_message=src_msg)
         return
 
     if data.startswith("crypto:check:"):
@@ -7530,7 +7604,7 @@ def handle_callbacks(call):
                 mark_crypto_invoice_status(inv_id, "cancelled")
                 crypto_client.delete_invoice(inv_id)
                 safe_answer_cb(call.id, "Счёт отменён.")
-                safe_edit_text("❌ Счёт отменён.", chat_id, msg_id)
+                send_or_edit_screen(chat_id, "❌ Счёт отменён.", source_message=src_msg)
                 return
         safe_answer_cb(call.id)
         return
@@ -7538,11 +7612,11 @@ def handle_callbacks(call):
     if data.startswith("detail:"):
         ph = data.split(":", 1)[1]
         if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Некорректный отчёт.")
+            safe_answer_cb(call.id, "Отчёт устарел — сделай свежий скан.", show_alert=True)
             return
         cached = cache_get(ph)
         if not cached:
-            safe_answer_cb(call.id, "Отчёт устарел в кэше.", show_alert=True)
+            safe_answer_cb(call.id, "Отчёт устарел в кэше — отправь фото заново.", show_alert=True)
             return
         safe_answer_cb(call.id)
         scores_t, full_t = cached[0], cached[1]
@@ -7556,13 +7630,16 @@ def handle_callbacks(call):
     if data.startswith("growth:"):
         ph = data.split(":", 1)[1]
         if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id)
+            safe_answer_cb(call.id, "Отчёт устарел — сделай свежий скан.", show_alert=True)
             return
         _, pro_tier, _, _ = get_user_access(uid)
         if pro_tier <= 0 and not is_staff(uid):
             safe_answer_cb(call.id, "Персональный план роста доступен только в PRO!", show_alert=True)
             t, kb = build_buy_screen(uid, tab="pro")
-            safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+        if not cache_get(ph):
+            safe_answer_cb(call.id, "Отчёт устарел в кэше — сделай свежий скан.", show_alert=True)
             return
         with _growth_busy_lock:
             if (uid, ph) in _growth_busy:
@@ -7576,7 +7653,10 @@ def handle_callbacks(call):
     if data.startswith("share:"):
         ph = data.split(":", 1)[1]
         if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id)
+            safe_answer_cb(call.id, "Отчёт устарел — отправь фото заново.", show_alert=True)
+            return
+        if not cache_get(ph):
+            safe_answer_cb(call.id, "Отчёт устарел в кэше — сделай свежий скан.", show_alert=True)
             return
         with _share_busy_lock:
             if (uid, ph) in _share_busy:
@@ -7593,7 +7673,11 @@ def handle_callbacks(call):
             return
         ph = data.split(":", 1)[1]
         if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Некорректный хэш.")
+            safe_answer_cb(call.id, "Некорректный хэш отчёта.", show_alert=True)
+            return
+        cached = cache_get(ph)
+        if not cached or not cached[7]:
+            safe_answer_cb(call.id, "Запись устарела в кэше — отправь фото заново.", show_alert=True)
             return
         with _rerate_busy_lock:
             if (uid, ph) in _rerate_busy:
@@ -7613,7 +7697,7 @@ def handle_callbacks(call):
             clear_pending_modes(uid)
             safe_answer_cb(call.id)
             t, kb = build_staff_panel(uid)
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data == "staff:stats":
@@ -7621,21 +7705,21 @@ def handle_callbacks(call):
             kb = InlineKeyboardMarkup()
             kb.add(InlineKeyboardButton("🔄 Обновить", callback_data="staff:stats"))
             kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            safe_edit_text(build_stats_text(), chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, build_stats_text(), reply_markup=kb, source_message=src_msg)
             return
 
         if data == "staff:help":
             safe_answer_cb(call.id)
             kb = InlineKeyboardMarkup()
             kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            safe_edit_text(build_staff_help_text(uid), chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, build_staff_help_text(uid), reply_markup=kb, source_message=src_msg)
             return
 
         if data.startswith("staff:pro:"):
             flt = data.split(":", 2)[2]
             safe_answer_cb(call.id)
             t, kb = build_pro_list_screen(flt)
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data.startswith("staff:users:"):
@@ -7643,7 +7727,7 @@ def handle_callbacks(call):
             pg = int(pg_s) if pg_s.isdigit() else 1
             safe_answer_cb(call.id)
             t, kb = build_users_page_screen(pg)
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if not is_admin(uid):
@@ -7653,19 +7737,19 @@ def handle_callbacks(call):
         if data == "staff:plans":
             safe_answer_cb(call.id)
             t, kb = build_plans_admin_screen()
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data == "staff:promos":
             safe_answer_cb(call.id)
             t, kb = build_promos_admin_screen()
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data == "staff:mods":
             safe_answer_cb(call.id)
             t, kb = build_mods_admin_screen()
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data == "staff:models":
@@ -7675,13 +7759,12 @@ def handle_callbacks(call):
             for m in PRESET_MODELS:
                 kb.add(InlineKeyboardButton(f"🤖 {m}", callback_data=f"model:set:{m}"))
             kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            safe_edit_text(
+            send_or_edit_screen(
+                chat_id,
                 f"<b>🤖 Модели ИИ</b>\nАктивные: <code>{html.escape(', '.join(get_active_models()))}</code>\n\n"
                 "Нажми на пресет или отправь список моделей текстом:",
-                chat_id,
-                msg_id,
-                parse_mode="HTML",
                 reply_markup=kb,
+                source_message=src_msg,
             )
             return
 
@@ -7691,12 +7774,11 @@ def handle_callbacks(call):
             clear_awaiting_model(uid)
             safe_answer_cb(call.id, f"Выбрана модель {m_name}")
             t, kb = build_staff_panel(uid)
-            safe_edit_text(
-                f"✅ Активная модель: <code>{html.escape(', '.join(saved))}</code>\n\n{t}",
+            send_or_edit_screen(
                 chat_id,
-                msg_id,
-                parse_mode="HTML",
+                f"✅ Активная модель: <code>{html.escape(', '.join(saved))}</code>\n\n{t}",
                 reply_markup=kb,
+                source_message=src_msg,
             )
             return
 
@@ -7704,12 +7786,11 @@ def handle_callbacks(call):
             cleared = cache_clear_all()
             safe_answer_cb(call.id, f"Очищено записей: {cleared}", show_alert=True)
             t, kb = build_staff_panel(uid)
-            safe_edit_text(
-                f"🗑 Кэш фото очищен (удалено: <b>{cleared}</b>).\n\n{t}",
+            send_or_edit_screen(
                 chat_id,
-                msg_id,
-                parse_mode="HTML",
+                f"🗑 Кэш фото очищен (удалено: <b>{cleared}</b>).\n\n{t}",
                 reply_markup=kb,
+                source_message=src_msg,
             )
             return
 
@@ -7724,13 +7805,12 @@ def handle_callbacks(call):
             safe_answer_cb(call.id)
             kb = InlineKeyboardMarkup()
             kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:home"))
-            safe_edit_text(
+            send_or_edit_screen(
+                chat_id,
                 "📥 <b>Восстановление базы данных</b>\n\n"
                 "Отправь файл резервной копии <code>.db</code> документом в течение 10 минут.",
-                chat_id,
-                msg_id,
-                parse_mode="HTML",
                 reply_markup=kb,
+                source_message=src_msg,
             )
             return
 
@@ -7741,12 +7821,11 @@ def handle_callbacks(call):
             safe_answer_cb(call.id)
             kb = InlineKeyboardMarkup()
             kb.add(InlineKeyboardButton("❌ Отмена", callback_data="bcast:cancel"))
-            safe_edit_text(
-                "📢 <b>Режим рассылки</b>\nПришли сообщение (текст, фото или пост) — я покажу предпросмотр перед отправкой.",
+            send_or_edit_screen(
                 chat_id,
-                msg_id,
-                parse_mode="HTML",
+                "📢 <b>Режим рассылки</b>\nПришли сообщение (текст, фото или пост) — я покажу предпросмотр перед отправкой.",
                 reply_markup=kb,
+                source_message=src_msg,
             )
             return
 
@@ -7754,7 +7833,7 @@ def handle_callbacks(call):
             clear_broadcast_state(uid)
             safe_answer_cb(call.id, "Рассылка отменена.")
             t, kb = build_staff_panel(uid)
-            safe_edit_text(t, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
         if data == "bcast:confirm":
@@ -7764,7 +7843,11 @@ def handle_callbacks(call):
                 safe_answer_cb(call.id, "Сессия рассылки истекла.")
                 return
             safe_answer_cb(call.id, "Рассылка запущена!")
-            safe_edit_text("🚀 Рассылка запущена в фоне. По завершении придёт отчёт.", chat_id, msg_id)
+            send_or_edit_screen(
+                chat_id,
+                "🚀 Рассылка запущена в фоне. По завершении придёт отчёт.",
+                source_message=src_msg,
+            )
             threading.Thread(
                 target=_run_broadcast_async,
                 args=(uid, chat_id, st["from_chat_id"], st["message_id"]),
@@ -7868,11 +7951,8 @@ def handle_media_messages(message):
 
         if battle_item.get("msg1") is None:
             set_awaiting_battle(uid, gender=battle_item["gender"], msg1=file_id)
-            safe_send_message(
-                chat_id,
-                "✅ <b>Фото №1 получено!</b> Теперь отправь <b>фото №2</b> (анфас).",
-                parse_mode="HTML",
-            )
+            t, kb = build_battle_prompt_screen(battle_item["gender"], has_first=True)
+            safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
             return
         else:
             pop_awaiting_battle(uid)
