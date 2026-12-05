@@ -231,11 +231,22 @@ REF_MILESTONES = [
 ]
 
 DEFAULT_PLANS = {
+    "pack3": {
+        "title": "⚡ 3 скана",
+        "desc": "Пакет из 3 сканов внешности (не сгорают)",
+        "stars": 45,
+        "rub": 59,
+        "type": "pack",
+        "amount": 3,
+        "daily_limit": 0,
+        "sort_order": 5,
+        "is_active": 1,
+    },
     "pack5": {
         "title": "⚡ 5 сканов",
         "desc": "Пакет из 5 сканов внешности (не сгорают)",
-        "stars": 50,
-        "rub": 100,
+        "stars": 75,
+        "rub": 89,
         "type": "pack",
         "amount": 5,
         "daily_limit": 0,
@@ -245,30 +256,63 @@ DEFAULT_PLANS = {
     "pack15": {
         "title": "🔥 15 сканов",
         "desc": "Выгодный пакет из 15 сканов внешности (не сгорают)",
-        "stars": 100,
-        "rub": 200,
+        "stars": 160,
+        "rub": 199,
         "type": "pack",
         "amount": 15,
         "daily_limit": 0,
         "sort_order": 20,
         "is_active": 1,
     },
+    "pack30": {
+        "title": "💥 30 сканов",
+        "desc": "Максимальный пакет из 30 сканов внешности (не сгорают)",
+        "stars": 280,
+        "rub": 349,
+        "type": "pack",
+        "amount": 30,
+        "daily_limit": 0,
+        "sort_order": 25,
+        "is_active": 1,
+    },
+    "pro24h": {
+        "title": "🔥 PRO на сутки",
+        "desc": "До 10 сканов/день, анализ профиля, план роста и приоритет на 24 часа",
+        "stars": 80,
+        "rub": 99,
+        "type": "pro_hours",
+        "amount": 24,
+        "daily_limit": 10,
+        "sort_order": 28,
+        "is_active": 1,
+    },
     "pro7": {
         "title": "✨ PRO на неделю",
         "desc": f"До {PRO7_DAILY_LIMIT} сканов/день, анализ профиля, план роста и повышенный приоритет на {PRO7_DAYS} дней",
-        "stars": 170,
-        "rub": 300,
+        "stars": 195,
+        "rub": 249,
         "type": "pro7",
         "amount": PRO7_DAYS,
         "daily_limit": PRO7_DAILY_LIMIT,
         "sort_order": 30,
         "is_active": 1,
     },
+    "pro14": {
+        "title": "⚡ PRO 14 дней",
+        "desc": "До 12 сканов/день, анализ профиля, план роста и приоритет на 14 дней",
+        "stars": 280,
+        "rub": 349,
+        "type": "pro30",
+        "amount": 14,
+        "daily_limit": 12,
+        "sort_order": 35,
+        "is_active": 0,
+    },
     "pro30": {
         "title": f"👑 PRO на {PRO30_DAYS} дней",
         "desc": f"До {PRO30_DAILY_LIMIT} сканов/день, анализ профиля, план роста и приоритет на {PRO30_DAYS} дней",
-        "stars": 300,
-        "rub": 500,
+        "stars": 390,
+        "rub": 490,
         "type": "pro30",
         "amount": PRO30_DAYS,
         "daily_limit": PRO30_DAILY_LIMIT,
@@ -278,8 +322,8 @@ DEFAULT_PLANS = {
     "pro180": {
         "title": "🌟 PRO на 6 месяцев",
         "desc": f"До {PRO30_DAILY_LIMIT} сканов/день, анализ профиля, план роста и приоритет на {PRO180_DAYS} дней",
-        "stars": 500,
-        "rub": 1000,
+        "stars": 790,
+        "rub": 990,
         "type": "pro30",
         "amount": PRO180_DAYS,
         "daily_limit": PRO30_DAILY_LIMIT,
@@ -289,8 +333,8 @@ DEFAULT_PLANS = {
     "pro_life": {
         "title": "💎 PRO Навсегда",
         "desc": f"До {PRO_LIFE_DAILY_LIMIT} сканов/день, анализ профиля, топ-приоритет и все будущие функции",
-        "stars": 1500,
-        "rub": 2000,
+        "stars": 1990,
+        "rub": 2490,
         "type": "pro_life",
         "amount": 0,
         "daily_limit": PRO_LIFE_DAILY_LIMIT,
@@ -300,7 +344,7 @@ DEFAULT_PLANS = {
 }
 
 _plans_lock = threading.Lock()
-PLANS = {k: dict(v) for k, v in DEFAULT_PLANS.items()}
+PLANS = {k: dict(v) for k, v in DEFAULT_PLANS.items() if v.get("is_active", 1)}
 _mods_lock = threading.Lock()
 _moderators = set()
 _sponsors_lock = threading.Lock()
@@ -6516,9 +6560,9 @@ def build_plans_admin_screen():
         "\n<b>Команды (только владелец):</b>\n"
         "• <code>. добавить тариф id значение зв руб Название [лимит/д]</code>\n"
         "  <i>Примеры:</i>\n"
-        "  <code>. добавить тариф pack30 30сканов 180 350 💥 30 сканов</code>\n"
-        "  <code>. добавить тариф pro14 14д 220 400 ⚡ PRO 14 дней 12/д</code>\n"
-        "  <code>. добавить тариф pro24h 24ч 60 120 🔥 PRO на сутки 10/д</code>\n"
+        "  <code>. добавить тариф pack30 30сканов 280 349 💥 30 сканов</code>\n"
+        "  <code>. добавить тариф pro14 14д 280 349 ⚡ PRO 14 дней 12/д</code>\n"
+        "  <code>. добавить тариф pro24h 24ч 80 99 🔥 PRO на сутки 10/д</code>\n"
         "• <code>. цена id зв руб</code> — сменить цену\n"
         "• <code>. тариф вкл id</code> / <code>. тариф выкл id</code>\n"
         "• <code>. удалить тариф id</code> / <code>. сбросить тарифы</code>"
@@ -7007,7 +7051,7 @@ def handle_dot_staff_command(message):
             safe_send_message(
                 chat_id,
                 "Формат:\n<code>. добавить тариф id значение зв руб Название [лимит/д]</code>\n"
-                "Пример:\n<code>. добавить тариф pro14 14д 220 400 ⚡ PRO 14 дней 12/д</code>",
+                "Пример:\n<code>. добавить тариф pro14 14д 280 349 ⚡ PRO 14 дней 12/д</code>",
                 parse_mode="HTML",
             )
             return True
@@ -7066,7 +7110,7 @@ def handle_dot_staff_command(message):
     if low.startswith("цена "):
         parts = body.split()
         if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
-            safe_send_message(chat_id, "Формат: <code>. цена pack5 50 100</code>", parse_mode="HTML")
+            safe_send_message(chat_id, "Формат: <code>. цена pack5 75 89</code>", parse_mode="HTML")
             return True
         ok = update_plan_prices_db(parts[1], stars=int(parts[2]), rub=int(parts[3]))
         safe_send_message(
@@ -8542,6 +8586,63 @@ def main():
         load_plans_from_db()
     except Exception as e:
         log_error(f"prices_v2_migrated: {e}")
+
+    try:
+        with db_conn() as conn:
+            c = conn.cursor()
+            c.execute("SELECT value FROM bot_settings WHERE key = 'prices_v3_migrated'")
+            if not c.fetchone():
+                v3_updates = [
+                    ("pack3", 45, 59, None),
+                    ("pack5", 75, 89, None),
+                    ("pack15", 160, 199, None),
+                    ("pack30", 280, 349, None),
+                    ("pro24h", 80, 99, None),
+                    ("pro7", 195, 249, None),
+                    ("pro14", 280, 349, 0),
+                    ("pro30", 390, 490, None),
+                    ("pro180", 790, 990, None),
+                    ("pro_life", 1990, 2490, None),
+                ]
+                for pid, st_val, rub_val, act_val in v3_updates:
+                    if act_val is None:
+                        c.execute(
+                            "UPDATE plans SET stars = ?, rub = ? WHERE plan_id = ?",
+                            (st_val, rub_val, pid),
+                        )
+                    else:
+                        c.execute(
+                            "UPDATE plans SET stars = ?, rub = ?, is_active = ? WHERE plan_id = ?",
+                            (st_val, rub_val, act_val, pid),
+                        )
+                    if c.rowcount == 0 and pid in DEFAULT_PLANS:
+                        p = DEFAULT_PLANS[pid]
+                        c.execute(
+                            """
+                            INSERT OR IGNORE INTO plans (
+                                plan_id, title, desc, stars, rub, plan_type,
+                                amount, daily_limit, sort_order, is_active
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                pid,
+                                p["title"],
+                                p["desc"],
+                                st_val,
+                                rub_val,
+                                p["type"],
+                                int(p["amount"]),
+                                int(p.get("daily_limit", 0)),
+                                int(p.get("sort_order", 100)),
+                                int(p.get("is_active", 1)) if act_val is None else act_val,
+                            ),
+                        )
+                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('prices_v3_migrated', '1')")
+                print("[Plans] Цены тарифов обновлены по миграции prices_v3_migrated.")
+        load_plans_from_db()
+    except Exception as e:
+        log_error(f"prices_v3_migrated: {e}")
 
     try:
         with db_conn() as conn:
