@@ -4223,13 +4223,12 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         if ear_val < 2.55 and params["Глаза"] > 6.7:
             params["Глаза"] = round(max(6.0, params["Глаза"] - 0.6), 1)
 
-    if g == "m" and fwhr_val is not None and fwhr_val < 1.78:
-        narrow_bone_cap = 6.5 if fwhr_val < 1.75 else 6.8
-        if weak_metrics_cnt >= 1 or ear_val is None or ear_val < 3.25:
-            if "Скулы" in params and params["Скулы"] > narrow_bone_cap:
-                params["Скулы"] = narrow_bone_cap
-            if "Подбородок" in params and params["Подбородок"] > narrow_bone_cap:
-                params["Подбородок"] = narrow_bone_cap
+    if g == "m" and fwhr_val is not None and fwhr_val < 1.74 and weak_metrics_cnt >= 2:
+        if ear_val is None or ear_val < 3.25:
+            if "Скулы" in params and params["Скулы"] > 6.5:
+                params["Скулы"] = 6.5
+            if "Подбородок" in params and params["Подбородок"] > 6.5:
+                params["Подбородок"] = 6.5
 
     core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
     core_avg = sum(core_vals) / len(core_vals) if core_vals else params.get("Гармония", 5.2)
@@ -4243,8 +4242,8 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         elif bone_avg <= 5.3:
             harm_cap = core_avg + 0.25
         else:
-            harm_cap = core_avg + 0.25
-        if g == "m" and fwhr_val is not None and fwhr_val < 1.75 and weak_metrics_cnt >= 2:
+            harm_cap = core_avg + 0.30
+        if g == "m" and fwhr_val is not None and fwhr_val < 1.74 and weak_metrics_cnt >= 2:
             harm_cap = min(harm_cap, 6.2)
         if params["Гармония"] > harm_cap:
             params["Гармония"] = round(harm_cap, 1)
@@ -4253,27 +4252,24 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     if bio_score is not None and "Пропорции" in params:
         eff_bio = min(float(bio_score), core_avg + 0.4)
         is_strong_model_frame = (
-            core_avg >= 7.0
+            core_avg >= 6.8
             and weak_metrics_cnt == 0
-            and (fwhr_val is None or fwhr_val >= 1.82)
+            and (fwhr_val is None or fwhr_val >= 1.74)
         )
         if is_strong_model_frame:
-            w_bio = 0.10
+            w_bio = 0.08
         else:
-            w_bio = 0.28 if g == "m" else 0.18
+            w_bio = 0.22 if g == "m" else 0.18
         params["Пропорции"] = round(
             max(1.0, min(SCALE_MAX, params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio)),
             1,
         )
         if is_strong_model_frame:
-            prop_floor = round(core_avg - 0.6, 1)
+            prop_floor = round(core_avg - 0.5, 1)
             if params["Пропорции"] < prop_floor:
                 params["Пропорции"] = prop_floor
-        elif g == "m" and fwhr_val is not None:
-            if fwhr_val < 1.75:
-                params["Пропорции"] = round(min(params["Пропорции"], 6.1), 1)
-            elif fwhr_val < 1.80:
-                params["Пропорции"] = round(min(params["Пропорции"], 6.4), 1)
+        elif g == "m" and fwhr_val is not None and fwhr_val < 1.74 and weak_metrics_cnt >= 2:
+            params["Пропорции"] = round(min(params["Пропорции"], 6.1), 1)
 
     geom_metrics_by_name = {m.get("name"): m for m in geom_metrics_list}
     harmony_ref = params.get("Гармония", 5.2)
@@ -4448,10 +4444,10 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         final_raw = core_avg + 0.30
 
     if g == "m" and geom:
-        if fwhr_val is not None and fwhr_val < 1.75:
-            final_raw = min(final_raw, 6.2 if weak_metrics_cnt >= 2 else 6.4)
-        elif weak_metrics_cnt >= 2:
-            final_raw = min(final_raw, 6.6)
+        if fwhr_val is not None and fwhr_val < 1.74 and weak_metrics_cnt >= 2:
+            final_raw = min(final_raw, 6.2)
+        elif weak_metrics_cnt >= 3:
+            final_raw = min(final_raw, 6.4)
 
     if final_raw > 8.5:
         final_raw = 8.5 + (final_raw - 8.5) * 0.35
