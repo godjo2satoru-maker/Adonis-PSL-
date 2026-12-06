@@ -4218,17 +4218,49 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     low_txt = (raw + " " + (full_text or "")).lower()
 
     geom_metrics_list = (geom or {}).get("metrics") or []
+    geom_metrics_by_name = {m.get("name"): m for m in geom_metrics_list}
     fwhr_val = float(geom["fwhr_val"]) if (geom and geom.get("fwhr_val") is not None) else None
     ear_val = float(geom["eye_aspect_ratio"]) if (geom and geom.get("eye_aspect_ratio") is not None) else None
     sym_val = float(geom["symmetry_pct"]) if (geom and geom.get("symmetry_pct") is not None) else None
 
-    if g == "m" and ear_val is not None and "Глаза" in params:
-        if ear_val < 2.55 and params["Глаза"] > 6.5:
-            params["Глаза"] = round(max(5.8, params["Глаза"] - 0.5), 1)
+    major_failo_names = ("FWHR", "Нос к межглазному", "Кантальный тилт", "ESR (глаза к лицу)")
+    major_failo_points = 0.0
+    for m_name in major_failo_names:
+        m_obj = geom_metrics_by_name.get(m_name)
+        if not m_obj:
+            continue
+        st = m_obj.get("status")
+        if st == "Зона роста":
+            major_failo_points += 1.0
+        elif st == "Далеко от идеала":
+            major_failo_points += 1.5
+    if sym_val is not None and sym_val < 81.0:
+        major_failo_points += 1.0 if sym_val >= 77.0 else 1.5
+
+    tilt_m = geom_metrics_by_name.get("Кантальный тилт")
+    tilt_val = float(tilt_m["value"]) if (tilt_m and tilt_m.get("value") is not None) else None
+    if g == "m" and "Глаза" in params:
+        if ear_val is not None and ear_val < 2.55 and params["Глаза"] > 6.4:
+            params["Глаза"] = round(max(5.6, params["Глаза"] - 0.5), 1)
+        elif (
+            tilt_val is not None
+            and ear_val is not None
+            and tilt_val < 4.2
+            and ear_val < 3.05
+            and params["Глаза"] > 6.6
+        ):
+            params["Глаза"] = 6.6
+
+    nm_ic_early = geom_metrics_by_name.get("Нос к межглазному")
+    if nm_ic_early and "Нос" in params:
+        if nm_ic_early.get("status") == "Далеко от идеала" and params["Нос"] > 5.0:
+            params["Нос"] = 5.0
+        elif nm_ic_early.get("status") == "Зона роста" and params["Нос"] > 5.7:
+            params["Нос"] = 5.7
 
     sym_penalty = 0.0
     if sym_val is not None and sym_val < 81.0:
-        sym_penalty = min(0.45, (81.0 - sym_val) * 0.11)
+        sym_penalty = min(0.85, (81.0 - sym_val) * 0.18)
 
     fwhr_prop_penalty = 0.0
     if g == "m" and fwhr_val is not None and fwhr_val < 1.78:
@@ -4255,16 +4287,15 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
         eff_bio = min(float(bio_score), core_avg + 0.35)
-        w_bio = 0.14 if core_avg >= 7.0 else (0.20 if g == "m" else 0.18)
+        w_bio = 0.12 if (core_avg >= 7.0 and major_failo_points == 0.0) else (0.22 if g == "m" else 0.18)
         blended_prop = params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio
         blended_prop -= fwhr_prop_penalty + sym_penalty * 0.65
         params["Пропорции"] = round(max(1.0, min(SCALE_MAX, blended_prop)), 1)
-        if core_avg >= 7.0 and sym_penalty == 0.0:
+        if core_avg >= 7.0 and major_failo_points == 0.0:
             prop_floor = round(core_avg - 0.6, 1)
             if params["Пропорции"] < prop_floor:
                 params["Пропорции"] = prop_floor
 
-    geom_metrics_by_name = {m.get("name"): m for m in geom_metrics_list}
     harmony_ref = params.get("Гармония", 5.2)
 
     if geom and "Брови" in params and "Гармония" in params:
@@ -4438,6 +4469,12 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
 
     if sym_penalty > 0.0:
         final_raw = max(1.0, final_raw - sym_penalty * 0.45)
+
+    if g == "m":
+        if major_failo_points >= 2.0 and final_raw > 6.1:
+            final_raw = min(6.4, 6.1 + (final_raw - 6.1) * 0.35)
+        elif major_failo_points >= 1.0 and final_raw > 6.3:
+            final_raw = min(6.6, 6.3 + (final_raw - 6.3) * 0.45)
 
     if final_raw > 8.5:
         final_raw = 8.5 + (final_raw - 8.5) * 0.35
