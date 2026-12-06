@@ -421,17 +421,19 @@ _rate_last_prune = 0.0
 _scan_queue = queue.PriorityQueue()
 _scan_seq = itertools.count()
 
+MSK_OFFSET_SEC = 3 * 3600
+
 
 def get_today_str():
-    return time.strftime("%Y-%m-%d")
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + MSK_OFFSET_SEC))
 
 
 def format_date_from_ts(ts):
-    return time.strftime("%d.%m.%Y", time.localtime(ts))
+    return time.strftime("%d.%m.%Y", time.gmtime(float(ts) + MSK_OFFSET_SEC))
 
 
 def format_datetime_from_ts(ts):
-    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
+    return time.strftime("%d.%m.%Y %H:%M", time.gmtime(float(ts) + MSK_OFFSET_SEC))
 
 
 def format_time_left(expires_at):
@@ -1029,7 +1031,7 @@ def init_db():
 
 
 def create_db_backup_file():
-    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() + MSK_OFFSET_SEC))
     out_path = os.path.join(tempfile.gettempdir(), f"adonis_backup_{stamp}.db")
     with _db_maintenance_lock:
         src = sqlite3.connect(DB_PATH, timeout=30)
@@ -2006,7 +2008,8 @@ def credit_referral_on_first_scan(user_id):
                         """
                         UPDATE users
                         SET is_premium = 1, pro_tier = 1, pro_until = ?,
-                            pro_source = ?, pro_reminded_until = 0
+                            pro_source = ?, pro_reminded_until = 0,
+                            daily_used = 0, daily_reset_date = ''
                         WHERE user_id = ?
                         """,
                         (cur_until, new_source, referrer_id),
@@ -2169,7 +2172,7 @@ def get_user_access(user_id):
             pro_tier = 0
             pro_until = 0
             cursor.execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
                 (user_id,),
             )
 
@@ -2272,7 +2275,8 @@ def grant_pro_seconds_to_user(user_id, duration_sec, source="admin", tier=1, dai
             """
             UPDATE users
             SET is_premium = 1, pro_tier = ?, pro_until = ?,
-                pro_source = ?, pro_daily_limit = ?, pro_reminded_until = 0
+                pro_source = ?, pro_daily_limit = ?, pro_reminded_until = 0,
+                daily_used = 0, daily_reset_date = ''
             WHERE user_id = ?
             """,
             (final_tier, new_until, final_source, final_dl, user_id),
@@ -2294,7 +2298,8 @@ def apply_plan_to_user(user_id, plan_id):
                 """
                 UPDATE users
                 SET is_premium = 1, pro_tier = 2, pro_until = 0,
-                    pro_source = ?, pro_daily_limit = ?, pro_reminded_until = 0
+                    pro_source = ?, pro_daily_limit = ?, pro_reminded_until = 0,
+                    daily_used = 0, daily_reset_date = ''
                 WHERE user_id = ?
                 """,
                 (plan_id, custom_dl, user_id),
@@ -3102,7 +3107,7 @@ def activate_promocode_for_user(user_id, raw_code):
             c.execute("INSERT INTO promo_uses (code, user_id) VALUES (?, ?)", (code, user_id))
             c.execute("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?", (code,))
             c.execute(
-                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'promo', pro_daily_limit = 0, pro_reminded_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'promo', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
                 (user_id,),
             )
             return (
