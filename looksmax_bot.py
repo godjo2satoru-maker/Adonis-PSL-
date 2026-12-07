@@ -228,6 +228,7 @@ PROFILE_WAIT_TTL = 1800
 PROMO_WAIT_TTL = 600
 BATTLE_WAIT_TTL = 900
 RESTORE_WAIT_TTL = 600
+SPONSOR_WAIT_TTL = 600
 AUTO_BACKUP_INTERVAL = 86400
 PRO_REMINDER_INTERVAL = 3600
 PRO_REMINDER_WINDOW = 86400
@@ -413,6 +414,8 @@ _awaiting_promo = {}
 _promo_wait_lock = threading.Lock()
 _awaiting_restore = {}
 _restore_lock = threading.Lock()
+_awaiting_sponsor = {}
+_sponsor_wait_lock = threading.Lock()
 _db_maintenance_lock = threading.Lock()
 _growth_busy = set()
 _growth_busy_lock = threading.Lock()
@@ -494,6 +497,11 @@ def normalize_tg_url(raw_url):
     if u.startswith("@") and len(u) > 1:
         return "https://t.me/" + u.lstrip("@")
     return u
+
+
+def is_valid_button_url(url):
+    u = (url or "").strip().lower()
+    return u.startswith(("https://", "http://", "tg://"))
 
 
 def normalize_sponsor_chat_id(raw):
@@ -818,6 +826,33 @@ def is_awaiting_restore(user_id):
     return bool(ts is not None and (time.time() - ts <= RESTORE_WAIT_TTL))
 
 
+def set_awaiting_sponsor(user_id, state_dict):
+    payload = dict(state_dict or {})
+    payload["ts"] = time.time()
+    with _sponsor_wait_lock:
+        _awaiting_sponsor[user_id] = payload
+
+
+def get_awaiting_sponsor(user_id):
+    with _sponsor_wait_lock:
+        item = _awaiting_sponsor.get(user_id)
+        if not item:
+            return None
+        if (time.time() - item.get("ts", 0)) > SPONSOR_WAIT_TTL:
+            _awaiting_sponsor.pop(user_id, None)
+            return None
+        return dict(item)
+
+
+def clear_awaiting_sponsor(user_id):
+    with _sponsor_wait_lock:
+        return _awaiting_sponsor.pop(user_id, None) is not None
+
+
+def is_awaiting_sponsor(user_id):
+    return get_awaiting_sponsor(user_id) is not None
+
+
 def clear_pending_modes(user_id):
     clear_awaiting_profile(user_id)
     clear_awaiting_battle(user_id)
@@ -825,6 +860,7 @@ def clear_pending_modes(user_id):
     clear_awaiting_model(user_id)
     clear_awaiting_promo(user_id)
     clear_awaiting_restore(user_id)
+    clear_awaiting_sponsor(user_id)
 
 
 def get_db():
@@ -1742,9 +1778,6 @@ def format_op_reward_label(cfg=None, short=False):
     rtype = c.get("type", "none")
     rval = int(c.get("value", 0))
     if rtype == "scans" and rval > 0:
-        if short:
-            word = pluralize_ru(rval, "бесплатный рейт", "бесплатных рейта", "бесплатных рейтов")
-            return f"+{rval} {word}"
         word = pluralize_ru(rval, "бесплатный рейт", "бесплатных рейта", "бесплатных рейтов")
         return f"+{rval} {word}"
     if rtype == "pro_sec" and rval >= 60:
@@ -2467,7 +2500,7 @@ def grant_pro_seconds_to_user(user_id, duration_sec, source="admin", tier=1, dai
 
         with _plans_lock:
             paid_sources = {"pro24h", "pro7", "pro14", "pro30", "pro180"} | set(PLANS.keys())
-        keep_paid = is_active_timed and cur_source in paid_sources and source in ("ref", "promo", "admin")
+        keep_paid = is_active_timed and cur_source in paid_sources and source in ("ref", "promo", "admin", "op_reward")
         final_source = cur_source if keep_paid else source
 
         c.execute(
@@ -3861,7 +3894,7 @@ def analyze_face_geometry(image_bytes, gender="m"):
         with io.BytesIO(image_bytes) as bio, Image.open(bio) as pil_img:
             rgb_img = pil_img.convert("RGB")
             w, h = rgb_img.size
-            rgb_arr = np.asarray(rgb_img, dtype=np.uint8)
+            rgb_arr = np.ascontiguousarray(rgb_img, dtype=np.uint8)
 
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_arr)
         result = landmarker.detect(mp_img)
@@ -5351,134 +5384,7 @@ def render_profile_card(
     with io.BytesIO() as out_buf:
         canvas.convert("RGB").save(out_buf, format="JPEG", quality=92, subsampling=0)
         return out_buf.getvalue()
-def safe_send_message(chat_id, text, **kwargs):
-    try:
-        return bot.send_message(chat_id, text, **kwargs)
-    except Exception as e:
-        log_error(f"safe_send_message({chat_id}): {e}")
-        return None
-
-
-def safe_edit_text(text, chat_id, message_id, **kwargs):
-    try:
-        return bot.edit_message_text(text, chat_id, message_id, **kwargs)
-    except Exception as e:
-        if "message is not modified" not in str(e).lower():
-            log_error(f"safe_edit_text({chat_id}, {message_id}): {e}")
-        return None
-
-
-def send_or_edit_screen(chat_id, text, reply_markup=None, source_message=None, parse_mode="HTML"):
-    if source_message is not None and getattr(source_message, "content_type", "") == "text":
-        try:
-            return bot.edit_message_text(
-                text,
-                chat_id,
-                source_message.message_id,
-                parse_mode=parse_mode,
-                reply_markup=reply_markup,
-            )
-        except Exception as e:
-            if "message is not modified" in str(e).lower():
-                return source_message
-            log_error(f"send_or_edit_screen({chat_id}, {source_message.message_id}): {e}")
-    return safe_send_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
-
-
-def safe_delete_message(chat_id, message_id):
-    try:
-        bot.delete_message(chat_id, message_id)
-    except Exception:
-        pass
-
-
-def safe_answer_cb(call_id, text="", show_alert=False):
-    try:
-        bot.answer_callback_query(call_id, text=text, show_alert=show_alert)
-    except Exception:
-        pass
-
-
-def sanitize_command_text(text):
-    if not text:
-        return ""
-    s = str(text)
-    for ch in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"):
-        s = s.replace(ch, "")
-    for sp in ("\u00a0", "\u202f", "\u2007", "\u2009", "\u200a", "\t", "\r"):
-        s = s.replace(sp, " ")
-    s = re.sub(r"[ ]{2,}", " ", s)
-    return s.strip()
-
-
-def split_long_html(text, limit=3900):
-    if len(text) <= limit:
-        return [text]
-    chunks = []
-    cur = ""
-    for para in text.split("\n\n"):
-        cand = f"{cur}\n\n{para}" if cur else para
-        if len(cand) <= limit:
-            cur = cand
-        else:
-            if cur:
-                chunks.append(cur)
-                cur = ""
-            if len(para) <= limit:
-                cur = para
-            else:
-                for line in para.split("\n"):
-                    cand_l = f"{cur}\n{line}" if cur else line
-                    if len(cand_l) <= limit:
-                        cur = cand_l
-                    else:
-                        if cur:
-                            chunks.append(cur)
-                            cur = ""
-                        while len(line) > limit:
-                            chunks.append(line[:limit])
-                            line = line[limit:]
-                        cur = line
-    if cur:
-        chunks.append(cur)
-    return chunks or [text[:limit]]
-
-
-def check_user_required_subscriptions(user_id, bypass_staff=True):
-    if bypass_staff and is_staff(user_id):
-        return True, [], [], []
-    channels = get_required_bonus_channels()
-    if not channels:
-        return True, [], [], []
-
-    confirmed_ids = get_user_op_confirmed_ids(user_id)
-    api_missing = []
-    unverified_missing = []
-    unverified_all_ids = []
-
-    not_member_errors = (
-        "user not found",
-        "user_not_participant",
-        "participant_id_invalid",
-        "user_id_invalid",
-    )
-
-    for ch in channels:
-        ch_id_str = str(ch["id"])
-        if ch.get("link_only"):
-            unverified_all_ids.append(ch_id_str)
-            if ch_id_str not in confirmed_ids:
-                unverified_missing.append(ch)
-            continue
-
-        try:
-            member = bot.get_chat_member(ch["api_chat_id"], user_id)
-            st = getattr(member, "status", "")
-            is_sub = st in ("member", "administrator", "creator") or (
-                st == "restricted" and bool(getattr(member, "is_member", False))
-            )
-            if not is_sub:
-                api_missing.append(ch)
+# ... existing code ...
         except Exception as e:
             err_low = str(e).lower()
             if any(tok in err_low for tok in not_member_errors):
@@ -5488,19 +5394,27 @@ def check_user_required_subscriptions(user_id, bypass_staff=True):
                 unverified_all_ids.append(ch_id_str)
                 if ch_id_str not in confirmed_ids:
                     unverified_missing.append(ch)
+
+    all_missing = api_missing + unverified_missing
+    return len(all_missing) == 0, api_missing, unverified_missing, unverified_all_ids
+
+
 def build_op_gate_screen(missing_channels=None, user_id=None):
     channels = missing_channels if missing_channels else get_required_bonus_channels()
+    valid_channels = [ch for ch in channels if is_valid_button_url(ch.get("url"))]
     kb = InlineKeyboardMarkup(row_width=1)
-    for ch in channels:
-        btn_lbl = f"📢 {ch['title']}" if len(channels) > 1 else f"📢 Подписаться: {ch['title']}"
+    for ch in valid_channels:
+        btn_lbl = f"📢 {ch['title']}" if len(valid_channels) > 1 else f"📢 Подписаться: {ch['title']}"
         kb.add(InlineKeyboardButton(btn_lbl[:60], url=ch["url"]))
     kb.add(InlineKeyboardButton("✅ Я подписался — проверить", callback_data="op:check"))
 
-    if len(channels) == 1:
-        ch_part = f"Подпишись на канал <b>{html.escape(channels[0]['title'])}</b> по кнопке ниже."
+    if len(valid_channels) == 1:
+        ch_part = f"Подпишись на канал <b>{html.escape(valid_channels[0]['title'])}</b> по кнопке ниже."
+    elif valid_channels:
+        ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in valid_channels)
+        ch_part = f"Подпишись на каналы ({len(valid_channels)} шт.):\n{ch_list}"
     else:
-        ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in channels)
-        ch_part = f"Подпишись на каналы ({len(channels)} шт.):\n{ch_list}"
+        ch_part = "Подпишись на обязательные каналы и нажми кнопку проверки ниже."
 
     reward_line = ""
     if user_id is not None and is_op_reward_available_for_user(user_id):
@@ -5514,151 +5428,25 @@ def build_op_gate_screen(missing_channels=None, user_id=None):
         "<i>Скан не списан.</i>"
     )
     return text, kb
-
-
-def ensure_op_subscribed(chat_id, user_id):
-    ok, api_missing, unverified_missing, _ = check_user_required_subscriptions(
-        user_id, bypass_staff=True
-    )
-    if ok:
-        return True
-    t, kb = build_op_gate_screen(api_missing + unverified_missing, user_id=user_id)
-    safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    return False
-
-
-def get_user_priority(user_id, pro_tier):
-    if is_staff(user_id) or pro_tier == 2:
-        return 0
-    if pro_tier == 1:
-        return 1
-    if pro_tier == 3:
-        return 2
-    return 3
-
-
-def format_pro_status_line(user_id, free_limit, pro_tier, pro_until):
-    if pro_tier == 2:
-        dl = get_user_pro_daily_limit(user_id, pro_tier)
-        rem = get_pro_remaining_today(user_id, pro_tier)
-        return f"💎 <b>PRO Навсегда</b> • сегодня: <b>{rem}/{dl}</b> | доп. сканов: <b>{free_limit}</b>"
-    if pro_tier in (1, 3):
-        dl = get_user_pro_daily_limit(user_id, pro_tier)
-        rem = get_pro_remaining_today(user_id, pro_tier)
-        tier_lbl = "✨ PRO (Неделя)" if pro_tier == 3 else "👑 PRO"
-        until_s = format_datetime_from_ts(pro_until) if pro_until > 0 else "бессрочно"
-        return (
-            f"<b>{tier_lbl}</b> до <b>{until_s}</b> • сегодня: <b>{rem}/{dl}</b>"
-            + (f" | доп. сканов: <b>{free_limit}</b>" if free_limit > 0 else "")
-        )
-    return f"⚡ Доступно сканов: <b>{free_limit}</b>"
-
-
-def build_main_menu_kb(user_id):
-    g = get_user_gender(user_id)
-    scale_btn_lbl = "🔄 Шкала: 👩 Женская" if g == "f" else "🔄 Шкала: 👨 Мужская"
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.row(
-        InlineKeyboardButton("📸 Анализ анфас", callback_data="menu:front"),
-        InlineKeyboardButton("⚔️ Баттл 1 на 1", callback_data="menu:battle"),
-    )
-    kb.row(
-        InlineKeyboardButton("📐 Профиль (PRO)", callback_data="menu:profile_scan"),
-        InlineKeyboardButton("💎 Купить / PRO", callback_data="menu:buy"),
-    )
-    kb.row(InlineKeyboardButton(scale_btn_lbl, callback_data="toggle_g:home"))
-    kb.row(
-        InlineKeyboardButton("👤 Мой профиль", callback_data="menu:me"),
-        InlineKeyboardButton("🤝 Бесплатный PRO", callback_data="menu:ref"),
-    )
-    kb.row(
-        InlineKeyboardButton("🎁 Промокод", callback_data="menu:promo"),
-        InlineKeyboardButton("📖 Шкала PSL", callback_data="menu:scale"),
-    )
-    if is_op_reward_available_for_user(user_id):
-        rew_short = format_op_reward_label(short=True)
-        kb.row(
-            InlineKeyboardButton(
-                f"📢 {rew_short} за подписку"[:60],
-                callback_data="menu:channel_bonus",
-            )
-        )
-    sup_url = get_support_url()
-    if sup_url:
-        kb.row(InlineKeyboardButton("💬 Поддержка", url=sup_url))
-    if is_admin(user_id):
-        kb.row(InlineKeyboardButton("👑 Админ-панель", callback_data="staff:home"))
-    elif is_moderator(user_id):
-        kb.row(InlineKeyboardButton("🛡 Панель модератора", callback_data="staff:home"))
-    return kb
-
-
-def build_front_prompt_screen(gender="m"):
-    g = normalize_gender(gender)
-    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
-    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
-    text = (
-        "<b>📸 Анализ лица анфас (500 точек)</b>\n\n"
-        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
-        "Отправь чёткое фото лица анфас (ровный свет, камера на уровне глаз, без очков и фильтров).\n\n"
-        "<i>💡 Фото анфас можно отправлять в этот чат в любой момент — заходить в меню не обязательно.</i>"
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:front"))
-    kb.add(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return text, kb
-
-
-def build_profile_prompt_screen(gender="m"):
-    g = normalize_gender(gender)
-    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
-    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
-    text = (
-        "<b>📐 Боковой профиль PRO</b>\n\n"
-        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
-        "Отправь чёткое фото строго <b>сбоку (90°)</b>, чтобы были видны подбородок, нос и линия челюсти."
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:profile"))
-    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
-    return text, kb
-
-
-def build_battle_prompt_screen(gender="m", has_first=False):
-    g = normalize_gender(gender)
-    g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
-    switch_lbl = "🔄 Сменить на 👨 Мужскую" if g == "f" else "🔄 Сменить на 👩 Женскую"
-    if has_first:
-        step_line = "✅ <b>Фото №1 уже загружено!</b> Отправь <b>фото №2 (анфас)</b> для запуска баттла."
-    else:
-        step_line = "Отправь <b>2 фото анфас</b> (по очереди или сразу альбомом)."
-    text = (
-        "<b>⚔️ Баттл 1 на 1</b>\n\n"
-        f"Текущая шкала: <b>{g_lbl} (1.0–10.0)</b>\n\n"
-        f"{step_line}\n"
-        f"Стоимость: <b>{BATTLE_SCAN_COST} скана</b> (при ошибке возвращаются)."
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton(switch_lbl, callback_data="toggle_g:battle"))
-    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
-    return text, kb
-
-
+# ... existing code ...
 def build_channel_bonus_screen():
     channels = get_required_bonus_channels()
+    valid_channels = [ch for ch in channels if is_valid_button_url(ch.get("url"))]
     rew_lbl = format_op_reward_label()
     kb = InlineKeyboardMarkup(row_width=1)
-    for ch in channels:
-        btn_lbl = f"📢 {ch['title']}" if len(channels) > 1 else f"📢 Подписаться: {ch['title']}"
+    for ch in valid_channels:
+        btn_lbl = f"📢 {ch['title']}" if len(valid_channels) > 1 else f"📢 Подписаться: {ch['title']}"
         kb.add(InlineKeyboardButton(btn_lbl[:60], url=ch["url"]))
     kb.add(InlineKeyboardButton("✅ Проверить подписку и забрать", callback_data="channel:check"))
     kb.add(InlineKeyboardButton("⬅️ Назад", callback_data="menu:home"))
 
-    if len(channels) == 1:
-        step1 = f"1. Подпишись на канал <b>{html.escape(channels[0]['title'])}</b> по кнопке ниже"
+    if len(valid_channels) == 1:
+        step1 = f"1. Подпишись на канал <b>{html.escape(valid_channels[0]['title'])}</b> по кнопке ниже"
+    elif valid_channels:
+        ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in valid_channels)
+        step1 = f"1. Подпишись на все каналы ({len(valid_channels)} шт.):\n{ch_list}"
     else:
-        ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in channels)
-        step1 = f"1. Подпишись на все каналы ({len(channels)} шт.):\n{ch_list}"
+        step1 = "1. Подпишись на обязательные каналы"
 
     text = (
         f"<b>📢 Бонус: {html.escape(rew_lbl)}</b>\n\n"
@@ -5666,1479 +5454,18 @@ def build_channel_bonus_screen():
         "2. Нажми «✅ Проверить подписку и забрать» — награда зачислится мгновенно!"
     )
     return text, kb
-
-
-def build_adult_confirm_kb():
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("✅ Мне уже есть 18 лет — продолжить", callback_data="adult:confirm"))
-    return kb
-
-
-def build_home_text(user_id):
-    free_limit, pro_tier, pro_until, _ = get_user_access(user_id)
-    gender = get_user_gender(user_id)
-    g_label = "👩 Женская" if gender == "f" else "👨 Мужская"
-    status_line = format_pro_status_line(user_id, free_limit, pro_tier, pro_until)
-    return (
-        "<b>ADONIS PSL — Биометрический анализ лица</b>\n\n"
-        f"{status_line}\n"
-        f"🎯 Активная шкала: <b>{g_label} (1.0–10.0)</b>\n\n"
-        "<b>Что умеет бот:</b>\n"
-        "• <b>Анализ анфас</b> — 500 точек, архетип и потенциал роста на шкале /10\n"
-        "• <b>Баттл 1 на 1</b> — сравнение 2 фото по всем чертам с короной победителя\n"
-        "• <b>Профиль и план роста (PRO)</b> — боковой профиль, подбор стрижки и план на 30 дней\n\n"
-        "<i>Можешь сразу отправить фото анфас в чат или выбрать режим кнопками ниже 👇</i>"
-    )
-
-
-def send_main_menu(chat_id, user_id, source_message=None):
-    text = build_home_text(user_id)
-    kb = build_main_menu_kb(user_id)
-    send_or_edit_screen(chat_id, text, reply_markup=kb, source_message=source_message)
-
-
-def build_buy_screen(user_id, tab="pro"):
-    active_tab = "packs" if tab == "packs" else "pro"
-    promo_code, pct = get_user_active_discount(user_id)
-    with _plans_lock:
-        active_plans = list(PLANS.items())
-
-    packs = [(pid, p) for pid, p in active_plans if p["type"] == "pack"]
-    pros = [(pid, p) for pid, p in active_plans if p["type"] != "pack"]
-
-    if active_tab == "pro" and not pros and packs:
-        active_tab = "packs"
-    elif active_tab == "packs" and not packs and pros:
-        active_tab = "pro"
-
-    lines = ["<b>💎 Магазин тарифов и сканов</b>\n"]
-    if promo_code and pct > 0:
-        lines.append(f"🎁 Активна скидка <b>-{pct}%</b> по промокоду <code>{html.escape(promo_code)}</code>!\n")
-
-    if active_tab == "packs":
-        lines.append("<b>⚡ Пакеты сканов (не сгорают):</b>")
-        for pid, p in packs:
-            pr = get_plan_pricing(pid, user_id=user_id)
-            hit_txt = " 🔥 <b>ХИТ</b>" if pid in HIT_PLAN_IDS else ""
-            if pct > 0:
-                lines.append(
-                    f"• <b>{html.escape(p['title'])}</b>{hit_txt} — <s>{pr['orig_stars']}⭐</s> <b>{pr['stars']}⭐</b> "
-                    f"/ <s>{pr['orig_rub']}₽</s> <b>{pr['rub']}₽</b>"
-                )
-            else:
-                lines.append(
-                    f"• <b>{html.escape(p['title'])}</b>{hit_txt} — <b>{pr['stars']}⭐</b> / <b>{pr['rub']}₽</b>"
-                )
-        lines.append("\n<i>Сканы хранятся бессрочно и подходят для анфаса и баттлов 1 на 1.</i>")
-    else:
-        lines.append("<b>👑 Подписки PRO (профиль + план роста + приоритет):</b>")
-        for pid, p in pros:
-            pr = get_plan_pricing(pid, user_id=user_id)
-            hit_txt = " 🔥 <b>ХИТ</b>" if pid in HIT_PLAN_IDS else ""
-            dl = p.get("daily_limit") or (
-                PRO_LIFE_DAILY_LIMIT
-                if p["type"] == "pro_life"
-                else (PRO7_DAILY_LIMIT if p["type"] == "pro7" else PRO30_DAILY_LIMIT)
-            )
-            if pct > 0:
-                lines.append(
-                    f"• <b>{html.escape(p['title'])}</b>{hit_txt} ({dl}/д) — "
-                    f"<s>{pr['orig_stars']}⭐</s> <b>{pr['stars']}⭐</b> / "
-                    f"<s>{pr['orig_rub']}₽</s> <b>{pr['rub']}₽</b>"
-                )
-            else:
-                lines.append(
-                    f"• <b>{html.escape(p['title'])}</b>{hit_txt} ({dl}/д) — "
-                    f"<b>{pr['stars']}⭐</b> / <b>{pr['rub']}₽</b>"
-                )
-        lines.append("\n<i>PRO открывает анализ бокового профиля, план роста с подбором стрижки и приоритетную очередь.</i>")
-
-    pay_methods = "⭐ Telegram Stars"
-    if crypto_client.is_enabled():
-        pay_methods += " или 🤖 @CryptoBot"
-    lines.append(f"\n💳 Оплата: <b>{pay_methods}</b> — активация мгновенно.")
-
-    kb = InlineKeyboardMarkup(row_width=2)
-    pro_tab_lbl = "✅ 👑 Подписки PRO" if active_tab == "pro" else "👑 Подписки PRO"
-    pack_tab_lbl = "✅ ⚡ Пакеты сканов" if active_tab == "packs" else "⚡ Пакеты сканов"
-    kb.row(
-        InlineKeyboardButton(pro_tab_lbl, callback_data="buy:tab:pro"),
-        InlineKeyboardButton(pack_tab_lbl, callback_data="buy:tab:packs"),
-    )
-
-    shown_list = packs if active_tab == "packs" else pros
-    for pid, p in shown_list:
-        pr = get_plan_pricing(pid, user_id=user_id)
-        hit_btn = " 🔥 ХИТ" if pid in HIT_PLAN_IDS else ""
-        kb.row(
-            InlineKeyboardButton(
-                f"{p['title']}{hit_btn} — {pr['stars']}⭐ / {pr['rub']}₽",
-                callback_data=f"buy:plan:{pid}",
-            )
-        )
-
-    active_invs = get_active_crypto_invoices_for_user(user_id)
-    if active_invs:
-        kb.row(
-            InlineKeyboardButton(
-                f"🧾 Мои неоплаченные счета ({len(active_invs)})",
-                callback_data="buy:my_invoices",
-            )
-        )
-
-    kb.row(
-        InlineKeyboardButton("🎁 Ввести промокод", callback_data="menu:promo"),
-        InlineKeyboardButton("🤝 Бесплатный PRO", callback_data="menu:ref"),
-    )
-    kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return "\n".join(lines), kb
-
-
-def build_ref_screen(user_id):
-    _, _, refs_cnt, _, _, _, _, _ = get_user_profile_stats(user_id)
-    pending_cnt = get_pending_referrals_count(user_id)
-    bot_uname = get_bot_username() or "Adn_face_bot"
-    ref_link = f"https://t.me/{bot_uname}?start=ref_{user_id}"
-
-    next_goal = None
-    for req_refs, pro_days in REF_MILESTONES:
-        if refs_cnt < req_refs:
-            next_goal = (req_refs, pro_days, req_refs - refs_cnt)
-            break
-
-    ladder_lines = []
-    for req_refs, pro_days in REF_MILESTONES:
-        mark = "✅" if refs_cnt >= req_refs else "▫️"
-        ladder_lines.append(f"{mark} <b>{req_refs} друзей</b> → <b>PRO на {pro_days} дн.</b>")
-
-    progress_txt = (
-        f"🎯 До следующей награды (PRO на {next_goal[1]} дн.): осталось <b>{next_goal[2]}</b> активн. друзей."
-        if next_goal
-        else "🏆 Все ступени реферальной программы достигнуты!"
-    )
-
-    text = (
-        "<b>🤝 Бесплатный PRO за приглашение друзей</b>\n\n"
-        "Друг засчитывается автоматически <b>после его первого выполненного скана</b> в боте.\n\n"
-        "<b>Лестница наград:</b>\n"
-        + "\n".join(ladder_lines)
-        + "\n\n"
-        f"👥 Засчитано друзей: <b>{refs_cnt}</b>\n"
-        f"⏳ Перешли по ссылке (ждут 1-го скана): <b>{pending_cnt}</b>\n"
-        f"{progress_txt}\n\n"
-        f"🔗 <b>Твоя ссылка:</b>\n<code>{html.escape(ref_link)}</code>"
-    )
-
-    share_msg = quote("Проверь свою внешность по 500 точкам и жёсткой шкале PSL 1.0–10.0 👇")
-    share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_msg}"
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("📤 Поделиться ссылкой с другом", url=share_url))
-    kb.add(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return text, kb
-
-
-def build_me_screen(user_id):
-    free_limit, pro_tier, pro_until, _ = get_user_access(user_id)
-    scans_cnt, best_sc, refs_cnt, _, _, _, last_sc, prev_sc = get_user_profile_stats(user_id)
-    pending_refs = get_pending_referrals_count(user_id)
-    gender = get_user_gender(user_id)
-    g_label = "👩 Женская" if gender == "f" else "👨 Мужская"
-    promo_code, pct = get_user_active_discount(user_id)
-    source = get_user_pro_source(user_id)
-
-    status_line = format_pro_status_line(user_id, free_limit, pro_tier, pro_until)
-    delta_str = ""
-    if last_sc > 0 and prev_sc > 0:
-        d = round(last_sc - prev_sc, 1)
-        if d > 0:
-            delta_str = f" (<b>+{d:.1f}</b> к прошлому)"
-        elif d < 0:
-            delta_str = f" (<b>{d:.1f}</b> к прошлому)"
-
-    lines = [
-        "<b>👤 Мой профиль</b>\n",
-        status_line,
-    ]
-    if pro_tier > 0 and source:
-        lines.append(f"🏷 Источник PRO: <b>{html.escape(format_pro_source(source, pro_tier))}</b>")
-    lines.append(f"🎯 Шкала: <b>{g_label} (1.0–10.0)</b>")
-    lines.append(f"📊 Выполнено сканов: <b>{scans_cnt}</b>")
-    if best_sc > 0:
-        lines.append(f"🏆 Лучший балл: <b>{best_sc:.1f}/10</b> ({category_by_score(best_sc, gender=gender)})")
-    if last_sc > 0:
-        lines.append(f"🕒 Последний скан: <b>{last_sc:.1f}/10</b>{delta_str}")
-    lines.append(f"🤝 Засчитано друзей: <b>{refs_cnt}</b> (ожидают 1-й скан: <b>{pending_refs}</b>)")
-    if promo_code and pct > 0:
-        lines.append(f"🎁 Активная скидка: <b>-{pct}%</b> (<code>{html.escape(promo_code)}</code>)")
-
-    kb = InlineKeyboardMarkup(row_width=2)
-    other_g = "f" if gender == "m" else "m"
-    other_lbl = "🔄 Переключить на 👩 Женскую" if other_g == "f" else "🔄 Переключить на 👨 Мужскую"
-    kb.row(InlineKeyboardButton(other_lbl, callback_data=f"setg:{other_g}"))
-    kb.row(
-        InlineKeyboardButton("💎 Купить / PRO", callback_data="menu:buy"),
-        InlineKeyboardButton("🎁 Промокод", callback_data="menu:promo"),
-    )
-    sup_url = get_support_url()
-    if sup_url:
-        kb.row(InlineKeyboardButton("💬 Поддержка", url=sup_url))
-    kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return "\n".join(lines), kb
-
-
-def build_scale_screen(gender="m"):
-    g = normalize_gender(gender)
-    text = get_scale_html(g)
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.row(
-        InlineKeyboardButton(
-            "✅ 👨 Мужская" if g == "m" else "👨 Мужская",
-            callback_data="scale:m",
-        ),
-        InlineKeyboardButton(
-            "✅ 👩 Женская" if g == "f" else "👩 Женская",
-            callback_data="scale:f",
-        ),
-    )
-    kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return text, kb
-
-
-def build_post_scan_kb(photo_hash, is_profile=False, viewer_is_staff=False):
-    kb = InlineKeyboardMarkup(row_width=2)
-    if not is_profile:
-        kb.row(
-            InlineKeyboardButton("📋 Подробный разбор", callback_data=f"detail:{photo_hash}"),
-            InlineKeyboardButton("📈 План роста (PRO)", callback_data=f"growth:{photo_hash}"),
-        )
-        kb.row(
-            InlineKeyboardButton("📐 Профиль (PRO)", callback_data=f"prof_card:{photo_hash}"),
-            InlineKeyboardButton("📤 Карточка для друга", callback_data=f"share:{photo_hash}"),
-        )
-        kb.row(
-            InlineKeyboardButton("⚔️ Баттл 1 на 1", callback_data="menu:battle"),
-            InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
-        )
-    else:
-        kb.row(InlineKeyboardButton("📋 Подробный разбор", callback_data=f"detail:{photo_hash}"))
-        kb.row(
-            InlineKeyboardButton("📸 Новый анфас", callback_data="menu:front"),
-            InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
-        )
-    if viewer_is_staff:
-        kb.row(InlineKeyboardButton("🔄 Переоценить без кэша", callback_data=f"rerate:{photo_hash}"))
-    return kb
-
-
-def build_no_scans_kb(user_id):
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("💎 Купить сканы / PRO", callback_data="menu:buy"))
-    kb.add(InlineKeyboardButton("🤝 Получить PRO за друзей", callback_data="menu:ref"))
-    if is_op_reward_available_for_user(user_id):
-        rew_short = format_op_reward_label(short=True)
-        kb.add(
-            InlineKeyboardButton(
-                f"📢 {rew_short} за подписку"[:60],
-                callback_data="menu:channel_bonus",
-            )
-        )
-    kb.add(InlineKeyboardButton("🎁 Ввести промокод", callback_data="menu:promo"))
-    return kb
-
-
-def build_front_result_caption(gender, metrics, delta=None, is_rerate=False):
-    score = (metrics or {}).get("final_score")
-    cat = (metrics or {}).get("category") or (category_by_score(score, gender=gender) if score is not None else "")
-    arch = ((metrics or {}).get("archetype") or "").strip()
-    pot = (metrics or {}).get("potential_score")
-    pot_note = ((metrics or {}).get("potential_note") or "").strip()
-
-    delta_txt = ""
-    if delta is not None and abs(delta) >= 0.1:
-        sign = "+" if delta > 0 else ""
-        delta_txt = f" ({sign}{delta:.1f} к прошлому)"
-
-    g_badge = "👩 Женская" if gender == "f" else "👨 Мужская"
-    header = f"<b>ADONIS PSL • {g_badge} шкала</b>"
-    if is_rerate:
-        header += " <i>(переоценка без кэша)</i>"
-
-    if score is None:
-        return header
-
-    lines = [
-        header,
-        f"Итог: <b>{float(score):.1f}/10 — {html.escape(cat)}</b>{delta_txt}",
-    ]
-    if arch:
-        lines.append(f"🎭 Типаж: <b>{html.escape(arch)}</b>")
-    if pot is not None and float(pot) >= float(score):
-        p_diff = round(float(pot) - float(score), 1)
-        pot_line = f"📈 Потенциал: <b>{float(pot):.1f}/10</b> (+{p_diff:.1f})"
-        if pot_note:
-            pot_line += f" — <i>{html.escape(pot_note)}</i>"
-        lines.append(pot_line)
-
-    return "\n".join(lines)
-
-
-def notify_referrer_on_first_scan(user_id):
-    try:
-        referrer_id, milestone_text = credit_referral_on_first_scan(user_id)
-        if not referrer_id:
-            return
-        _, _, refs_cnt, _, _, _, _, _ = get_user_profile_stats(referrer_id)
-        msg = (
-            "🤝 <b>Твой приглашённый друг выполнил первый скан!</b>\n"
-            f"Всего засчитано друзей: <b>{refs_cnt}</b>."
-        )
-        if milestone_text:
-            msg += f"\n\n{milestone_text}"
-        safe_send_message(referrer_id, msg, parse_mode="HTML")
-    except Exception as e:
-        log_error(f"notify_referrer_on_first_scan({user_id}): {e}")
-
-
-def run_front_analysis_core(processed_bytes, gender="m", source_file_id="", bypass_cache=False):
-    g = normalize_gender(gender)
-    photo_hash = make_photo_hash(processed_bytes, gender=g, is_profile=False)
-
-    if not bypass_cache:
-        cached = cache_get(photo_hash)
-        if cached:
-            scores_t, full_t, card_blob, card_fid, _, _, metrics_j, _ = cached
-            metrics = deserialize_metrics(metrics_j) or extract_metrics_fallback(scores_t, gender=g)
-            if not card_fid and not card_blob:
-                geom = analyze_face_geometry(processed_bytes, gender=g)
-                card_blob = render_result_card(
-                    processed_bytes,
-                    scores_t,
-                    geom=geom,
-                    gender=g,
-                    bot_username=get_bot_username(),
-                    params=(metrics or {}).get("params"),
-                    final_score=(metrics or {}).get("final_score"),
-                    category=(metrics or {}).get("category"),
-                    verdict=(metrics or {}).get("verdict"),
-                    archetype=(metrics or {}).get("archetype", ""),
-                    potential_score=(metrics or {}).get("potential_score"),
-                )
-            return {
-                "ok": True,
-                "photo_hash": photo_hash,
-                "scores_text": scores_t,
-                "full_text": full_t,
-                "card_bytes": card_blob,
-                "card_file_id": card_fid,
-                "metrics": metrics,
-                "from_cache": True,
-            }
-
-    geom = analyze_face_geometry(processed_bytes, gender=g)
-    q_ok, q_err = validate_front_photo_quality(processed_bytes, geom)
-    if not q_ok:
-        return {"ok": False, "error": q_err, "quality_fail": True}
-
-    geom_block = format_geometry_for_prompt(geom) if geom else ""
-    prompt = build_adult_prompt(geom_block, gender=g)
-
-    raw_resp, err = call_gemini_vision(processed_bytes, prompt, temperature=0.0, max_tokens=2300)
-    if err or not raw_resp:
-        return {"ok": False, "error": err or "Сервер анализа временно перегружен."}
-
-    if "===SPLIT===" in raw_resp:
-        part1, part2 = raw_resp.split("===SPLIT===", 1)
-    else:
-        part1, part2 = raw_resp, ""
-
-    if not geom:
-        geom = extract_visual_geometry(part1, gender=g)
-
-    (
-        scores_text,
-        final_score,
-        category,
-        verdict,
-        params,
-        archetype,
-        potential_score,
-        potential_note,
-    ) = normalize_adult_scores(part1, full_text=part2, geom=geom, gender=g)
-    if not scores_text or final_score is None:
-        return {
-            "ok": False,
-            "error": "Не удалось распознать лицо анфас. Пришли чёткое фото без очков и перекрытий.",
-        }
-
-    full_text = _format_full_breakdown(part2, geom=geom)
-    card_bytes = render_result_card(
-        processed_bytes,
-        scores_text,
-        geom=geom,
-        gender=g,
-        bot_username=get_bot_username(),
-        params=params,
-        final_score=final_score,
-        category=category,
-        verdict=verdict,
-        archetype=archetype,
-        potential_score=potential_score,
-    )
-    metrics_json = serialize_metrics(
-        gender=g,
-        final_score=final_score,
-        category=category,
-        verdict=verdict,
-        params_dict=params,
-        symmetry_pct=(geom or {}).get("symmetry_pct"),
-        face_shape=(geom or {}).get("face_shape", ""),
-        archetype=archetype,
-        potential_score=potential_score,
-        potential_note=potential_note,
-    )
-    cache_put(
-        photo_hash,
-        scores_text,
-        full_text,
-        card_image=card_bytes,
-        card_file_id="",
-        metrics_json=metrics_json,
-        source_file_id=source_file_id,
-        reset_derived=bypass_cache,
-    )
-    return {
-        "ok": True,
-        "photo_hash": photo_hash,
-        "scores_text": scores_text,
-        "full_text": full_text,
-        "card_bytes": card_bytes,
-        "card_file_id": "",
-        "metrics": deserialize_metrics(metrics_json),
-        "from_cache": False,
-    }
-
-
-def run_profile_analysis_core(processed_bytes, gender="m", source_file_id="", bypass_cache=False):
-    g = normalize_gender(gender)
-    photo_hash = make_photo_hash(processed_bytes, gender=g, is_profile=True)
-
-    if not bypass_cache:
-        cached = cache_get(photo_hash)
-        if cached:
-            scores_t, full_t, card_blob, card_fid, _, _, metrics_j, _ = cached
-            metrics = deserialize_metrics(metrics_j) or {}
-            if not card_fid and not card_blob:
-                card_blob = render_profile_card(
-                    processed_bytes,
-                    scores_t,
-                    gender=g,
-                    bot_username=get_bot_username(),
-                    params=metrics.get("params"),
-                    final_score=metrics.get("final_score"),
-                    category=metrics.get("category"),
-                    verdict=metrics.get("verdict"),
-                )
-            return {
-                "ok": True,
-                "photo_hash": photo_hash,
-                "scores_text": scores_t,
-                "full_text": full_t,
-                "card_bytes": card_blob,
-                "card_file_id": card_fid,
-                "final_score": metrics.get("final_score"),
-                "category": metrics.get("category"),
-                "from_cache": True,
-            }
-
-    prompt = get_profile_prompt(g)
-    raw_resp, err = call_gemini_vision(processed_bytes, prompt, temperature=0.0, max_tokens=1800)
-    if err or not raw_resp:
-        return {"ok": False, "error": err or "Сервер анализа временно перегружен."}
-
-    if "NOT_PROFILE" in raw_resp.upper():
-        return {
-            "ok": False,
-            "error": (
-                "На фото не виден боковой профиль (поворот 70–90°). "
-                "Пришли чёткое фото строго сбоку — скан возвращён на баланс."
-            ),
-        }
-
-    if "===SPLIT===" in raw_resp:
-        part1, part2 = raw_resp.split("===SPLIT===", 1)
-    else:
-        part1, part2 = raw_resp, ""
-
-    scores_text, final_score, category, verdict, params = normalize_profile_scores(part1, gender=g)
-    if not scores_text or final_score is None:
-        return {
-            "ok": False,
-            "error": "Не удалось оценить боковой профиль. Пришли чёткое фото сбоку — скан возвращён.",
-        }
-
-    full_text = clean_ai_text(part2)
-    card_bytes = render_profile_card(
-        processed_bytes,
-        scores_text,
-        gender=g,
-        bot_username=get_bot_username(),
-        params=params,
-        final_score=final_score,
-        category=category,
-        verdict=verdict,
-    )
-    metrics_json = serialize_metrics(
-        gender=g,
-        final_score=final_score,
-        category=category,
-        verdict=verdict,
-        params_dict=params,
-    )
-    cache_put(
-        photo_hash,
-        scores_text,
-        full_text,
-        card_image=card_bytes,
-        card_file_id="",
-        metrics_json=metrics_json,
-        source_file_id=source_file_id,
-        reset_derived=bypass_cache,
-    )
-    return {
-        "ok": True,
-        "photo_hash": photo_hash,
-        "scores_text": scores_text,
-        "full_text": full_text,
-        "card_bytes": card_bytes,
-        "card_file_id": "",
-        "final_score": final_score,
-        "category": category,
-        "from_cache": False,
-    }
-
-
-def _refund_task(task):
-    if task.get("is_staff_free"):
-        return
-    uid = task["user_id"]
-    if task["kind"] == "battle":
-        refund_battle_scans(uid, task.get("used_pro", 0), task.get("used_extra", 0))
-    else:
-        if task.get("used_pro", 0) > 0:
-            refund_pro_scan(uid, count=task["used_pro"])
-        if task.get("used_extra", 0) > 0:
-            refund_scan(uid, count=task["used_extra"])
-
-
-def _process_front_task(task):
-    chat_id = task["chat_id"]
-    uid = task["user_id"]
-    status_id = task["status_msg_id"]
-    gender = task["gender"]
-
-    try:
-        raw_bytes = download_telegram_image_bytes(task["file_id"])
-        proc_bytes, _ = preprocess_image_bytes(raw_bytes)
-        res = run_front_analysis_core(proc_bytes, gender=gender, source_file_id=task["file_id"])
-        if not res["ok"]:
-            _refund_task(task)
-            note = "Скан не списан (возвращён на баланс)." if res.get("quality_fail") else "Скан возвращён на баланс."
-            safe_edit_text(
-                f"⚠️ {html.escape(res['error'])}\n<i>{note}</i>",
-                chat_id,
-                status_id,
-                parse_mode="HTML",
-            )
-            return
-
-        metrics = res.get("metrics") or {}
-        score = metrics.get("final_score")
-        delta = record_user_scan_stats(uid, score=score, scan_increment=1)
-        notify_referrer_on_first_scan(uid)
-
-        caption = build_front_result_caption(gender, metrics, delta=delta, is_rerate=False)
-        kb = build_post_scan_kb(res["photo_hash"], is_profile=False, viewer_is_staff=is_staff(uid))
-
-        sent = None
-        if res.get("card_file_id"):
-            try:
-                sent = bot.send_photo(
-                    chat_id,
-                    res["card_file_id"],
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            except Exception:
-                sent = None
-
-        if sent is None:
-            card_b = res.get("card_bytes")
-            if not card_b:
-                geom = analyze_face_geometry(proc_bytes, gender=gender)
-                card_b = render_result_card(
-                    proc_bytes,
-                    res["scores_text"],
-                    geom=geom,
-                    gender=gender,
-                    bot_username=get_bot_username(),
-                    params=metrics.get("params"),
-                    final_score=score,
-                    category=metrics.get("category"),
-                    verdict=metrics.get("verdict"),
-                    archetype=metrics.get("archetype", ""),
-                    potential_score=metrics.get("potential_score"),
-                )
-            with io.BytesIO(card_b) as bio:
-                bio.name = "adonis_card.jpg"
-                sent = bot.send_photo(
-                    chat_id,
-                    bio,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            if sent and getattr(sent, "photo", None):
-                cache_set_card_file_id(res["photo_hash"], sent.photo[-1].file_id)
-
-        safe_delete_message(chat_id, status_id)
-    except Exception as e:
-        log_error(f"_process_front_task({uid}): {e}")
-        _refund_task(task)
-        safe_edit_text(
-            "⚠️ Не удалось обработать фото. Попробуй отправить другое чёткое изображение.\n"
-            "<i>Скан возвращён на баланс.</i>",
-            chat_id,
-            status_id,
-            parse_mode="HTML",
-        )
-
-
-def _process_profile_task(task):
-    chat_id = task["chat_id"]
-    uid = task["user_id"]
-    status_id = task["status_msg_id"]
-    gender = task["gender"]
-
-    try:
-        raw_bytes = download_telegram_image_bytes(task["file_id"])
-        proc_bytes, _ = preprocess_image_bytes(raw_bytes)
-        res = run_profile_analysis_core(proc_bytes, gender=gender, source_file_id=task["file_id"])
-        if not res["ok"]:
-            _refund_task(task)
-            safe_edit_text(
-                f"⚠️ {html.escape(res['error'])}",
-                chat_id,
-                status_id,
-                parse_mode="HTML",
-            )
-            return
-
-        record_user_scan_stats(uid, score=None, scan_increment=1)
-        notify_referrer_on_first_scan(uid)
-
-        score = res.get("final_score")
-        cat = res.get("category") or ""
-        g_badge = "👩 Женский" if gender == "f" else "👨 Мужской"
-        caption = (
-            f"<b>📐 Боковой профиль PRO • {g_badge}</b>\n"
-            f"Итог профиля: <b>{float(score):.1f}/10 — {html.escape(cat)}</b>"
-            if score is not None
-            else "<b>📐 Анализ бокового профиля PRO</b>"
-        )
-        kb = build_post_scan_kb(res["photo_hash"], is_profile=True, viewer_is_staff=is_staff(uid))
-
-        sent = None
-        if res.get("card_file_id"):
-            try:
-                sent = bot.send_photo(
-                    chat_id,
-                    res["card_file_id"],
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            except Exception:
-                sent = None
-
-        if sent is None:
-            with io.BytesIO(res["card_bytes"]) as bio:
-                bio.name = "adonis_profile.jpg"
-                sent = bot.send_photo(
-                    chat_id,
-                    bio,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            if sent and getattr(sent, "photo", None):
-                cache_set_card_file_id(res["photo_hash"], sent.photo[-1].file_id)
-
-        safe_delete_message(chat_id, status_id)
-    except Exception as e:
-        log_error(f"_process_profile_task({uid}): {e}")
-        _refund_task(task)
-        safe_edit_text(
-            "⚠️ Не удалось проанализировать профиль. Попробуй другое фото строго сбоку.\n"
-            "<i>Скан возвращён на баланс.</i>",
-            chat_id,
-            status_id,
-            parse_mode="HTML",
-        )
-
-
-def _process_battle_task(task):
-    chat_id = task["chat_id"]
-    uid = task["user_id"]
-    status_id = task["status_msg_id"]
-    gender = task["gender"]
-
-    try:
-        raw1 = download_telegram_image_bytes(task["file_id_1"])
-        raw2 = download_telegram_image_bytes(task["file_id_2"])
-        proc1, _ = preprocess_image_bytes(raw1)
-        proc2, _ = preprocess_image_bytes(raw2)
-
-        res1 = run_front_analysis_core(proc1, gender=gender, source_file_id=task["file_id_1"])
-        if not res1["ok"]:
-            _refund_task(task)
-            safe_edit_text(
-                f"⚠️ Ошибка на фото №1: {html.escape(res1['error'])}\n<i>Сканы возвращены на баланс.</i>",
-                chat_id,
-                status_id,
-                parse_mode="HTML",
-            )
-            return
-
-        res2 = run_front_analysis_core(proc2, gender=gender, source_file_id=task["file_id_2"])
-        if not res2["ok"]:
-            _refund_task(task)
-            safe_edit_text(
-                f"⚠️ Ошибка на фото №2: {html.escape(res2['error'])}\n<i>Сканы возвращены на баланс.</i>",
-                chat_id,
-                status_id,
-                parse_mode="HTML",
-            )
-            return
-
-        m1 = res1["metrics"]
-        m2 = res2["metrics"]
-        battle_data = compute_battle_result(m1, m2, gender=gender)
-        card_bytes = render_battle_card(
-            proc1,
-            proc2,
-            battle_data,
-            m1,
-            m2,
-            bot_username=get_bot_username(),
-            get_font_fn=get_font,
-        )
-
-        record_user_scan_stats(uid, score=None, scan_increment=BATTLE_SCAN_COST)
-        notify_referrer_on_first_scan(uid)
-
-        w = battle_data["winner"]
-        if w == 1:
-            verdict_line = f"🏆 Победил <b>Боец 1</b> (перевес +{battle_data['score_diff']:.1f})"
-        elif w == 2:
-            verdict_line = f"🏆 Победил <b>Боец 2</b> (перевес +{battle_data['score_diff']:.1f})"
-        else:
-            verdict_line = "🤝 <b>Ничья по итоговому баллу</b>"
-
-        caption = (
-            "<b>⚔️ Баттл 1 на 1 завершён</b>\n"
-            f"Боец 1: <b>{battle_data['score1']:.1f}/10</b> ({html.escape(battle_data['cat1'])})\n"
-            f"Боец 2: <b>{battle_data['score2']:.1f}/10</b> ({html.escape(battle_data['cat2'])})\n"
-            f"Раунды: <b>{battle_data['wins1']} : {battle_data['wins2']}</b>\n"
-            f"{verdict_line}"
-        )
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.row(
-            InlineKeyboardButton("⚔️ Новый баттл", callback_data="menu:battle"),
-            InlineKeyboardButton("🏠 Меню", callback_data="menu:home"),
-        )
-        with io.BytesIO(card_bytes) as bio:
-            bio.name = "adonis_battle.jpg"
-            bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=kb)
-
-        safe_delete_message(chat_id, status_id)
-    except Exception as e:
-        log_error(f"_process_battle_task({uid}): {e}")
-        _refund_task(task)
-        safe_edit_text(
-            "⚠️ Не удалось провести баттл. Попробуй отправить два других чётких фото анфас.\n"
-            "<i>Сканы возвращены на баланс.</i>",
-            chat_id,
-            status_id,
-            parse_mode="HTML",
-        )
-
-
-def _scan_worker_loop(worker_idx):
-    while True:
-        _, _, task = _scan_queue.get()
-        try:
-            kind = task.get("kind")
-            if kind == "front":
-                _process_front_task(task)
-            elif kind == "profile":
-                _process_profile_task(task)
-            elif kind == "battle":
-                _process_battle_task(task)
-        except Exception as exc:
-            log_error(f"[Worker-{worker_idx}] Неожиданная ошибка: {exc}")
-        finally:
-            release_user(task["user_id"])
-            _scan_queue.task_done()
-            gc.collect()
-
-
-def enqueue_scan_task(task, priority):
-    if _scan_queue.qsize() >= MAX_SCAN_QUEUE_SIZE:
-        return False
-    _scan_queue.put((int(priority), next(_scan_seq), task))
-    return True
-
-
-def _extract_image_file_id(message):
-    if getattr(message, "photo", None):
-        return message.photo[-1].file_id, None
-    doc = getattr(message, "document", None)
-    if doc:
-        mime = (getattr(doc, "mime_type", "") or "").lower()
-        fname = (getattr(doc, "file_name", "") or "").lower()
-        if mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp")):
-            if getattr(doc, "file_size", 0) and doc.file_size > MAX_IMAGE_FILE_SIZE:
-                return None, "Файл слишком большой (максимум 15 МБ)."
-            return doc.file_id, None
-    return None, "Пришли обычное изображение (JPG/PNG)."
-
-
-def _consume_single_scan_or_reject(chat_id, user_id):
-    free_limit, pro_tier, pro_until, _ = get_user_access(user_id)
-    if is_staff(user_id):
-        return True, pro_tier, 0, 0, True
-
-    if pro_tier > 0:
-        daily_lim = get_user_pro_daily_limit(user_id, pro_tier)
-        if try_consume_pro_scan(user_id, daily_lim):
-            return True, pro_tier, 1, 0, False
-        if try_consume_extra_scan(user_id):
-            return True, pro_tier, 0, 1, False
-        safe_send_message(
-            chat_id,
-            f"⏳ Дневной PRO-лимит (<b>{daily_lim}/день</b>) на сегодня исчерпан, а доп. сканов нет.\n"
-            "Лимит обновится завтра в 00:00 — или докупи пакет сканов в /buy.",
-            parse_mode="HTML",
-            reply_markup=build_no_scans_kb(user_id),
-        )
-        return False, pro_tier, 0, 0, False
-
-    if try_consume_scan(user_id):
-        return True, 0, 0, 1, False
-
-    safe_send_message(
-        chat_id,
-        "🔒 <b>На балансе нет доступных сканов.</b>\n\n"
-        "Пополни баланс в <b>/buy</b>, введи промокод или пригласи 5 друзей для бесплатного PRO 👇",
-        parse_mode="HTML",
-        reply_markup=build_no_scans_kb(user_id),
-    )
-    return False, 0, 0, 0, False
-
-
-def start_battle_job(chat_id, user_id, file_id_1, file_id_2, gender):
-    free_limit, pro_tier, _, is_adult = get_user_access(user_id)
-    if not is_adult and not is_staff(user_id):
-        safe_send_message(
-            chat_id,
-            "⚠️ Подтверди, что тебе уже исполнилось 18 лет:",
-            reply_markup=build_adult_confirm_kb(),
-        )
-        return
-
-    if not ensure_op_subscribed(chat_id, user_id):
-        return
-
-    if not acquire_user(user_id):
-        safe_send_message(chat_id, "⏳ Твой предыдущий запрос ещё обрабатывается. Подожди пару секунд.")
-        return
-
-    is_staff_free = is_staff(user_id)
-    used_pro, used_extra = 0, 0
-    if not is_staff_free:
-        daily_lim = get_user_pro_daily_limit(user_id, pro_tier)
-        ok, used_pro, used_extra = try_consume_battle_scans(
-            user_id, pro_tier, daily_lim, cost=BATTLE_SCAN_COST
-        )
-        if not ok:
-            release_user(user_id)
-            safe_send_message(
-                chat_id,
-                f"🔒 Для <b>Баттла 1 на 1</b> нужно <b>{BATTLE_SCAN_COST} скана</b>.\n"
-                "Пополни баланс в /buy или получи PRO за друзей 👇",
-                parse_mode="HTML",
-                reply_markup=build_no_scans_kb(user_id),
-            )
-            return
-
-    priority = get_user_priority(user_id, pro_tier)
-    q_len = _scan_queue.qsize()
-    prio_lbl = "⚡ PRO-приоритет" if priority <= 2 else f"в очереди: {q_len + 1}"
-    status_msg = safe_send_message(
-        chat_id,
-        f"⚔️ <b>Запускаю Баттл 1 на 1...</b> ({prio_lbl})\n"
-        "Сверяю оба фото по 500 точкам и анатомии, подожди ~10–20 сек.",
-        parse_mode="HTML",
-    )
-    task = {
-        "kind": "battle",
-        "chat_id": chat_id,
-        "user_id": user_id,
-        "file_id_1": file_id_1,
-        "file_id_2": file_id_2,
-        "gender": normalize_gender(gender),
-        "status_msg_id": status_msg.message_id if status_msg else None,
-        "used_pro": used_pro,
-        "used_extra": used_extra,
-        "is_staff_free": is_staff_free,
-    }
-    if not enqueue_scan_task(task, priority):
-        _refund_task(task)
-        release_user(user_id)
-        if status_msg:
-            safe_edit_text(
-                "⚠️ Очередь переполнена, попробуй через минуту. Сканы возвращены.",
-                chat_id,
-                status_msg.message_id,
-            )
-
-
-def _flush_battle_album(media_group_id):
-    time.sleep(1.15)
-    with _battle_album_lock:
-        entry = _battle_album_buf.pop(media_group_id, None)
-    if not entry:
-        return
-    uid = entry["user_id"]
-    chat_id = entry["chat_id"]
-    files = entry["files"]
-    gender = entry["gender"]
-
-    if len(files) >= 2:
-        clear_awaiting_battle(uid)
-        start_battle_job(chat_id, uid, files[0], files[1], gender)
-    elif len(files) == 1:
-        set_awaiting_battle(uid, gender=gender, msg1=files[0])
-        t, kb = build_battle_prompt_screen(gender, has_first=True)
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-
-
-def on_crypto_invoice_paid(invoice_id, raw_item=None):
-    paid_row = mark_crypto_invoice_paid(invoice_id)
-    if not paid_row:
-        return
-    uid, plan_id, promo_code, rub_amount = paid_row
-    plan = get_plan_any(plan_id)
-    if not plan:
-        return
-    apply_plan_to_user(uid, plan_id)
-    if promo_code:
-        consume_discount_promo(uid, promo_code)
-
-    safe_send_message(
-        uid,
-        f"✅ <b>Оплата через CryptoBot подтверждена!</b>\n\n"
-        f"Тариф: <b>{html.escape(plan['title'])}</b> ({rub_amount} ₽)\n"
-        "Доступ активирован автоматически. Можешь отправлять фото!",
-        parse_mode="HTML",
-        reply_markup=build_main_menu_kb(uid),
-    )
-    for adm in ADMIN_IDS:
-        safe_send_message(
-            adm,
-            f"💰 <b>Оплата CryptoBot №{invoice_id}</b>\n"
-            f"Юзер: <code>{uid}</code>\n"
-            f"Тариф: <b>{html.escape(plan['title'])}</b> ({rub_amount} ₽)"
-            + (f"\nПромокод: <code>{html.escape(promo_code)}</code>" if promo_code else ""),
-            parse_mode="HTML",
-        )
-
-
-def on_crypto_invoice_expired(invoice_id):
-    mark_crypto_invoice_status(invoice_id, "expired")
-
-
-def send_stars_invoice_for_plan(chat_id, user_id, plan_id):
-    plan = get_plan_any(plan_id)
-    if not plan:
-        safe_send_message(chat_id, "❌ Тариф не найден или отключён.")
-        return
-    pr = get_plan_pricing(plan_id, user_id=user_id)
-    stars_price = pr["stars"]
-    promo = pr["promo_code"]
-    payload = f"plan:{plan_id}:{user_id}:{promo}"
-    try:
-        bot.send_invoice(
-            chat_id=chat_id,
-            title=plan["title"][:32],
-            description=(plan.get("desc") or plan["title"])[:255],
-            invoice_payload=payload,
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(label=plan["title"][:32], amount=int(stars_price))],
-            start_parameter=f"buy_{plan_id}",
-        )
-    except Exception as e:
-        log_error(f"send_stars_invoice_for_plan({user_id}, {plan_id}): {e}")
-        safe_send_message(chat_id, "⚠️ Не удалось выставить счёт в Telegram Stars. Попробуй чуть позже.")
-
-
-def send_crypto_invoice_for_plan(chat_id, user_id, plan_id):
-    if not crypto_client.is_enabled():
-        safe_send_message(chat_id, "⚠️ Оплата через CryptoBot временно отключена.")
-        return
-    plan = get_plan_any(plan_id)
-    if not plan:
-        safe_send_message(chat_id, "❌ Тариф не найден или отключён.")
-        return
-
-    pr = get_plan_pricing(plan_id, user_id=user_id)
-    rub_amount = pr["rub"]
-    promo = pr["promo_code"]
-    bot_uname = get_bot_username()
-    paid_url = f"https://t.me/{bot_uname}" if bot_uname else None
-
-    inv, err = crypto_client.create_fiat_invoice(
-        rub_amount=rub_amount,
-        description=f"Adonis PSL: {plan['title']}",
-        payload=f"plan:{plan_id}:{user_id}:{promo}",
-        expires_in=CRYPTO_INVOICE_TTL,
-        paid_btn_name="openBot" if paid_url else None,
-        paid_btn_url=paid_url,
-    )
-    if err or not inv:
-        safe_send_message(chat_id, f"⚠️ Не удалось создать счёт в CryptoBot: {html.escape(str(err))}")
-        return
-
-    exp_at = int(time.time()) + CRYPTO_INVOICE_TTL
-    save_crypto_invoice(
-        inv["invoice_id"],
-        user_id,
-        plan_id,
-        promo,
-        rub_amount,
-        inv["pay_url"],
-        exp_at,
-    )
-
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("💳 Перейти к оплате в @CryptoBot", url=inv["pay_url"]))
-    kb.add(InlineKeyboardButton("🔄 Проверить оплату", callback_data=f"crypto:check:{inv['invoice_id']}"))
-    kb.add(InlineKeyboardButton("❌ Отменить счёт", callback_data=f"crypto:cancel:{inv['invoice_id']}"))
-
-    safe_send_message(
-        chat_id,
-        f"🤖 <b>Счёт CryptoBot №{inv['invoice_id']} создан</b>\n\n"
-        f"Тариф: <b>{html.escape(plan['title'])}</b>\n"
-        f"К оплате: <b>{rub_amount} ₽</b> (в USDT / TON / BTC по курсу)\n"
-        + (f"Промокод: <code>{html.escape(promo)}</code> (-{pr['discount_pct']}%)\n" if promo else "")
-        + "Счёт действует 30 минут. После оплаты доступ откроется автоматически (или нажми «Проверить оплату»).",
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
-
-
-def build_staff_panel(user_id):
-    is_adm = is_admin(user_id)
-    role_title = "👑 Админ-панель (Владелец)" if is_adm else "🛡 Панель модератора"
-    lines = [
-        f"<b>{role_title}</b>\n",
-        "Выбери раздел кнопкой ниже или используй быстрые команды через точку (<code>. помощь</code>).",
-    ]
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.row(
-        InlineKeyboardButton("📊 Статистика", callback_data="staff:stats"),
-        InlineKeyboardButton("👑 Список PRO", callback_data="staff:pro:all"),
-    )
-    kb.row(
-        InlineKeyboardButton("👥 Юзеры", callback_data="staff:users:1"),
-        InlineKeyboardButton("📖 Все команды", callback_data="staff:help"),
-    )
-    if is_adm:
-        kb.row(
-            InlineKeyboardButton("💳 Тарифы", callback_data="staff:plans"),
-            InlineKeyboardButton("🎁 Промокоды", callback_data="staff:promos"),
-        )
-        kb.row(
-            InlineKeyboardButton("🤝 Спонсоры (ОП)", callback_data="staff:sponsors"),
-            InlineKeyboardButton("🛡 Модераторы", callback_data="staff:mods"),
-        )
-        kb.row(
-            InlineKeyboardButton("🤖 Модели ИИ", callback_data="staff:models"),
-            InlineKeyboardButton("📢 Рассылка", callback_data="staff:broadcast"),
-        )
-        kb.row(
-            InlineKeyboardButton("💾 Бэкап БД", callback_data="staff:backup"),
-            InlineKeyboardButton("📥 Восстановить БД", callback_data="staff:restore"),
-        )
-        kb.row(InlineKeyboardButton("🗑 Очистить кэш", callback_data="staff:clearcache"))
-    kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
-    return "\n".join(lines), kb
-
-
-def build_stats_text():
-    today = get_today_str()
-    now = int(time.time())
-    with db_conn() as conn:
-        c = conn.cursor()
-        total_users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        banned_users = c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 1").fetchone()[0]
-        new_today = c.execute("SELECT COUNT(*) FROM users WHERE date(created_at) = date('now')").fetchone()[0]
-        new_7d = c.execute("SELECT COUNT(*) FROM users WHERE created_at >= datetime('now', '-7 days')").fetchone()[0]
-        scanned_users = c.execute("SELECT COUNT(*) FROM users WHERE COALESCE(scans_count, 0) >= 1").fetchone()[0]
-        paid_users = c.execute(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT user_id FROM stars_payments
-                UNION
-                SELECT user_id FROM crypto_payments WHERE status = 'paid'
-                UNION
-                SELECT user_id FROM payment_requests WHERE status = 'approved'
-            )
-            """
-        ).fetchone()[0]
-
-        total_scans = c.execute("SELECT COALESCE(SUM(scans_count), 0) FROM users").fetchone()[0]
-        today_scans_row = c.execute("SELECT scans FROM daily_stats WHERE day = ?", (today,)).fetchone()
-        today_scans = today_scans_row[0] if today_scans_row else 0
-        cache_cnt = c.execute("SELECT COUNT(*) FROM photo_cache").fetchone()[0]
-
-        pro_rows = c.execute(
-            """
-            SELECT COALESCE(pro_tier, 0), LOWER(COALESCE(pro_source, ''))
-            FROM users
-            WHERE COALESCE(pro_tier, 0) = 2
-               OR (COALESCE(pro_tier, 0) IN (1, 3) AND (COALESCE(pro_until, 0) = 0 OR pro_until > ?))
-            """,
-            (now,),
-        ).fetchall()
-
-        stars_sum, stars_cnt = c.execute(
-            "SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM stars_payments"
-        ).fetchone()
-        crypto_sum, crypto_cnt = c.execute(
-            "SELECT COALESCE(SUM(rub_amount), 0), COUNT(*) FROM crypto_payments WHERE status = 'paid'"
-        ).fetchone()
-
-    src_counts = {
-        "ref": 0,
-        "promo": 0,
-        "admin": 0,
-        "paid_week": 0,
-        "paid_month": 0,
-        "paid_6m": 0,
-        "paid_life": 0,
-        "paid_other": 0,
-    }
-    for tier, src in pro_rows:
-        if src == "ref":
-            src_counts["ref"] += 1
-        elif src in ("promo", "op_reward"):
-            src_counts["promo"] += 1
-        elif src == "admin":
-            src_counts["admin"] += 1
-        elif src == "pro7":
-            src_counts["paid_week"] += 1
-        elif src == "pro30":
-            src_counts["paid_month"] += 1
-        elif src == "pro180":
-            src_counts["paid_6m"] += 1
-        elif src == "pro_life":
-            src_counts["paid_life"] += 1
-        elif src:
-            src_counts["paid_other"] += 1
-        else:
-            src_counts["admin"] += 1
-
-    scan_conv = (scanned_users / float(total_users) * 100.0) if total_users > 0 else 0.0
-    pay_conv = (paid_users / float(total_users) * 100.0) if total_users > 0 else 0.0
-
-    mods_cnt = len(list_moderators_db())
-    op_cnt = len(get_required_bonus_channels())
-    models_s = ", ".join(get_active_models())
-    return (
-        "<b>📊 Статистика Adonis PSL Bot</b>\n\n"
-        f"👥 Пользователей: <b>{total_users}</b> (в бане: {banned_users})\n"
-        f"🆕 Новых сегодня / за 7 дн.: <b>+{new_today}</b> / <b>+{new_7d}</b>\n"
-        f"🎯 Воронка: 1+ скан — <b>{scanned_users}</b> (<b>{scan_conv:.1f}%</b>) | купили — <b>{paid_users}</b> (<b>{pay_conv:.1f}%</b>)\n"
-        f"🛡 Модераторов: <b>{mods_cnt}</b> | 🤝 Каналов ОП: <b>{op_cnt}</b>\n"
-        f"📸 Сканов сегодня / всего: <b>{today_scans}</b> / <b>{total_scans}</b>\n"
-        f"🗄 Кэш фото: <b>{cache_cnt} / {PHOTO_CACHE_LIMIT}</b>\n\n"
-        f"👑 <b>Активных PRO: {len(pro_rows)}</b>\n"
-        f"• Купленных: нед. <b>{src_counts['paid_week']}</b> | мес. <b>{src_counts['paid_month']}</b> | "
-        f"6м <b>{src_counts['paid_6m']}</b> | ∞ <b>{src_counts['paid_life']}</b>"
-        + (f" | проч. <b>{src_counts['paid_other']}</b>" if src_counts["paid_other"] else "")
-        + "\n"
-        f"• За друзей: <b>{src_counts['ref']}</b> | Промо: <b>{src_counts['promo']}</b> | Админ: <b>{src_counts['admin']}</b>\n\n"
-        f"⭐ Выручка Stars: <b>{stars_sum} ⭐</b> ({stars_cnt} опл.)\n"
-        f"🤖 Выручка CryptoBot: <b>{crypto_sum} ₽</b> ({crypto_cnt} опл.)\n"
-        f"🧠 Модели ИИ: <code>{html.escape(models_s)}</code>\n"
-        f"📐 MediaPipe 500pts: <b>{'активен' if is_mediapipe_available() else 'отключён'}</b>"
-    )
-
-
-def build_pro_list_screen(flt="all"):
-    f_key = (flt or "all").strip().lower()
-    alias_map = {
-        "все": "all",
-        "all": "all",
-        "друзья": "ref",
-        "реф": "ref",
-        "ref": "ref",
-        "неделя": "pro7",
-        "pro7": "pro7",
-        "месяц": "pro30",
-        "pro30": "pro30",
-        "6мес": "pro180",
-        "pro180": "pro180",
-        "навсегда": "pro_life",
-        "pro_life": "pro_life",
-        "купленные": "paid",
-        "paid": "paid",
-        "промо": "promo",
-        "promo": "promo",
-        "админ": "admin",
-        "admin": "admin",
-    }
-    norm_f = alias_map.get(f_key, "all")
-    now = int(time.time())
-
-    with db_conn() as conn:
-        c = conn.cursor()
-        rows = c.execute(
-            """
-            SELECT user_id, COALESCE(username, ''), COALESCE(first_name, ''),
-                   COALESCE(pro_tier, 0), COALESCE(pro_until, 0),
-                   LOWER(COALESCE(pro_source, '')), COALESCE(referrals_count, 0)
-            FROM users
-            WHERE COALESCE(pro_tier, 0) = 2
-               OR (COALESCE(pro_tier, 0) IN (1, 3) AND (COALESCE(pro_until, 0) = 0 OR pro_until > ?))
-            ORDER BY pro_tier DESC, pro_until DESC
-            """,
-            (now,),
-        ).fetchall()
-
-    filtered = []
-    for row in rows:
-        src = row[5] or "admin"
-        if norm_f == "all":
-            filtered.append(row)
-        elif norm_f == "paid":
-            if src not in ("ref", "promo", "admin", "op_reward"):
-                filtered.append(row)
-        elif src == norm_f:
-            filtered.append(row)
-
-    lines = [f"<b>👑 Владельцы PRO (фильтр: {html.escape(norm_f)}) — всего {len(filtered)}</b>\n"]
-    if not filtered:
-        lines.append("<i>По этому фильтру активных PRO нет.</i>")
-    else:
-        for uid, uname, fname, tier, until_ts, src, refs in filtered[:40]:
-            who = f"@{uname}" if uname else (fname or f"ID {uid}")
-            exp_s = "∞" if tier == 2 else (format_date_from_ts(until_ts) if until_ts > 0 else "∞")
-            src_lbl = format_pro_source(src, tier)
-            ref_part = f" | 👥{refs}" if src == "ref" else ""
-            lines.append(f"• <code>{uid}</code> {html.escape(who)} — {html.escape(src_lbl)} (до {exp_s}){ref_part}")
-        if len(filtered) > 40:
-            lines.append(f"\n<i>...и ещё {len(filtered) - 40}</i>")
-
-    kb = InlineKeyboardMarkup(row_width=3)
-    kb.row(
-        InlineKeyboardButton("Все", callback_data="staff:pro:all"),
-        InlineKeyboardButton("💳 Купл.", callback_data="staff:pro:paid"),
-        InlineKeyboardButton("🤝 Друзья", callback_data="staff:pro:ref"),
-    )
-    kb.row(
-        InlineKeyboardButton("Нед.", callback_data="staff:pro:pro7"),
-        InlineKeyboardButton("Мес.", callback_data="staff:pro:pro30"),
-        InlineKeyboardButton("∞ Навсегда", callback_data="staff:pro:pro_life"),
-    )
-    kb.row(
-        InlineKeyboardButton("🎁 Промо", callback_data="staff:pro:promo"),
-        InlineKeyboardButton("👑 Админ", callback_data="staff:pro:admin"),
-        InlineKeyboardButton("⬅️ Панель", callback_data="staff:home"),
-    )
-    return "\n".join(lines), kb
-
-
-def build_users_page_screen(page=1):
-    page = max(1, int(page))
-    per_page = 15
-    offset = (page - 1) * per_page
-    now = int(time.time())
-
-    with db_conn() as conn:
-        c = conn.cursor()
-        total = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        rows = c.execute(
-            """
-            SELECT user_id, COALESCE(username, ''), COALESCE(first_name, ''),
-                   free_limit, COALESCE(pro_tier, 0), COALESCE(pro_until, 0),
-                   LOWER(COALESCE(pro_source, '')), COALESCE(scans_count, 0),
-                   COALESCE(is_banned, 0)
-            FROM users
-            ORDER BY created_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            (per_page, offset),
-        ).fetchall()
-
-    total_pages = max(1, (total + per_page - 1) // per_page)
-    short_tag = {
-        "pro24h": "[сутки]",
-        "pro7": "[нед.]",
-        "pro14": "[14д]",
-        "pro30": "[мес.]",
-        "pro180": "[6м]",
-        "pro_life": "[∞купл.]",
-        "ref": "[друзья]",
-        "promo": "[промо]",
-        "op_reward": "[ОП]",
-        "admin": "[адм.]",
-    }
-    lines = [f"<b>👥 Пользователи (стр. {page}/{total_pages}, всего {total})</b>\n"]
-    for uid, uname, fname, flim, tier, until_ts, src, scans, banned in rows:
-        who = f"@{uname}" if uname else (fname or "без имени")
-        active_pro = tier == 2 or (tier in (1, 3) and (until_ts == 0 or until_ts > now))
-        pro_mark = f" 👑{short_tag.get(src, f'[{src}]' if src else '[PRO]')}" if active_pro else ""
-        ban_mark = " 🚫" if banned else ""
-        mod_mark = " 🛡" if is_moderator(uid) else ""
-        lines.append(f"• <code>{uid}</code> {html.escape(who)}{mod_mark}{pro_mark}{ban_mark} | ⚡{flim} | 📸{scans}")
-
-    kb = InlineKeyboardMarkup(row_width=3)
-    nav = []
-    if page > 1:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"staff:users:{page - 1}"))
-    nav.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data="staff:home"))
-    if page < total_pages:
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"staff:users:{page + 1}"))
-    kb.row(*nav)
-    kb.row(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-    return "\n".join(lines), kb
-
-
-def build_plans_admin_screen():
-    all_p = get_all_plans_db()
-    lines = ["<b>💳 Управление тарифами</b>\n"]
-    for pid, p in all_p.items():
-        st = "✅" if p["is_active"] else "⛔️"
-        if p["type"] == "pack":
-            info = f"{p['amount']} сканов"
-        elif p["type"] == "pro_life":
-            info = f"PRO ∞ ({p['daily_limit'] or PRO_LIFE_DAILY_LIMIT}/д)"
-        elif p["type"] == "pro_hours":
-            info = f"PRO {p['amount']}ч ({p['daily_limit'] or PRO30_DAILY_LIMIT}/д)"
-        else:
-            dl = p["daily_limit"] or (PRO7_DAILY_LIMIT if p["type"] == "pro7" else PRO30_DAILY_LIMIT)
-            info = f"PRO {p['amount']}д ({dl}/д)"
-        lines.append(
-            f"{st} <code>{html.escape(pid)}</code> — <b>{html.escape(p['title'])}</b> "
-            f"[{info}] → <b>{p['stars']}⭐ / {p['rub']}₽</b>"
-        )
-
+# ... existing code ...
     lines.append(
-        "\n<b>Команды (только владелец):</b>\n"
-        "• <code>. добавить тариф id значение зв руб Название [лимит/д]</code>\n"
-        "  <i>Примеры:</i>\n"
-        "  <code>. добавить тариф pack30 30сканов 280 349 💥 30 сканов</code>\n"
-        "  <code>. добавить тариф pro14 14д 280 349 ⚡ PRO 14 дней 12/д</code>\n"
-        "  <code>. добавить тариф pro24h 24ч 80 99 🔥 PRO на сутки 10/д</code>\n"
-        "• <code>. цена id зв руб</code> — сменить цену\n"
-        "• <code>. тариф вкл id</code> / <code>. тариф выкл id</code>\n"
-        "• <code>. удалить тариф id</code> / <code>. сбросить тарифы</code>"
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("⬅️ В админ-панель", callback_data="staff:home"))
-    return "\n".join(lines), kb
-
-
-def build_mods_admin_screen():
-    mods = list_moderators_db()
-    lines = [f"<b>🛡 Модераторы бота ({len(mods)})</b>\n"]
-    if not mods:
-        lines.append("<i>Модераторы пока не назначены.</i>")
-    else:
-        for uid, uname, fname, created in mods:
-            who = f"@{uname}" if uname else (fname or "без имени")
-            lines.append(f"• <code>{uid}</code> {html.escape(who)} (с {str(created)[:10]})")
-
-    lines.append(
-        "\n<b>Права модератора:</b>\n"
-        "• Статистика, список PRO, инфо о юзерах, список юзеров\n"
-        "• Бан / разбан обычных юзеров, выдача сканов и срочного PRO (до 30 дн.)\n"
-        "• <i>Нет доступа к тарифам, спонсорам, промокодам, моделям, рассылкам, бэкапам и владельцу.</i>\n\n"
-        "<b>Команды:</b>\n"
-        "• <code>. добавить модератора @user</code> (или ID)\n"
-        "• <code>. снять модератора @user</code> (или ID)"
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("⬅️ В админ-панель", callback_data="staff:home"))
-    return "\n".join(lines), kb
-
-
-def build_sponsors_admin_screen():
-    sponsors = get_all_sponsors_db()
-    op_cfg = get_op_reward_config()
-    rew_lbl = format_op_reward_label(op_cfg)
-    wave_num = int(op_cfg.get("wave", 1))
-
-    lines = ["<b>🤝 Спонсоры и обязательная подписка (ОП)</b>\n"]
-    lines.append("<i>Без подписки на основной канал и активных спонсоров пользователи не смогут делать сканы.</i>")
-    lines.append(
-        f"🎁 <b>Награда за подписку на все каналы:</b> <b>{html.escape(rew_lbl)}</b> "
-        f"<i>(волна №{wave_num})</i>\n"
-    )
-    if _is_main_channel_configured():
-        lines.append(f"📌 Основной канал (.env): <code>{html.escape(CHANNEL_ID)}</code>")
-        if CHANNEL_URL:
-            lines.append(f"   🔗 {html.escape(CHANNEL_URL)}")
-    else:
-        lines.append("📌 Основной канал (.env): <i>не задан</i>")
-    lines.append("")
-
-    if not sponsors:
-        lines.append("<i>Дополнительных спонсоров пока нет.</i>")
-    else:
-        lines.append(f"<b>Спонсоры ({len(sponsors)}):</b>")
-        for sp in sponsors:
-            st = "✅" if sp["is_active"] else "⛔️"
-            if sp.get("link_only"):
-                mode_tag = "🔗 только ссылка"
-            else:
-                mode_tag = f"<code>{html.escape(sp['chat_id'])}</code>"
-            lines.append(
-                f"{st} <b>№{sp['id']}</b> — <b>{html.escape(sp['title'])}</b> ({mode_tag})\n"
-                f"   🔗 <code>{html.escape(sp['url'])}</code>"
-            )
-
-    lines.append(
-        "\n<b>Команды добавления (награду можно дописать в конце: +1, +2, 24ч):</b>\n"
-        "1. <b>Канал + спецссылка</b> (проверка подписки + учёт прихода у спонсора):\n"
-        "   <code>. добавить спонсора @channel https://t.me/+ссылка Название +1</code>\n"
-        "   <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>\n"
-        "2. <b>Обычный публичный канал:</b>\n"
-        "   <code>. добавить спонсора @channel Название +1</code>\n"
-        "3. <b>Просто спецссылка</b> (без ID и прав админа):\n"
-        "   <code>. добавить спонсора https://t.me/+ссылка Название +1</code>\n\n"
-        "<b>Управление наградой и спонсорами:</b>\n"
-        "• <code>. награда оп 1</code> / <code>2</code> / <code>24ч</code> / <code>выкл</code> — задать награду за ОП\n"
-        "• <code>. новая волна оп</code> — разрешить старым юзерам снова забрать бонус за новых спонсоров\n"
-        "• <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>\n"
-        "• <code>. удалить спонсора 1</code> (или <code>@channel</code>)"
+        "\n<b>Быстрое добавление:</b> нажми кнопку <b>«➕ Добавить спонсора»</b> ниже.\n"
+        "<b>Или командой (награду можно дописать в конце: +1, +2, 24ч):</b>\n"
+        "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название +1</code>\n"
+        "• <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>\n"
+        "• <code>. добавить спонсора https://t.me/+ссылка Название +1</code>\n"
+        "• <code>. награда оп 1|2|24ч|выкл</code> | <code>. новая волна оп</code>"
     )
 
     kb = InlineKeyboardMarkup(row_width=2)
+    kb.row(InlineKeyboardButton("➕ Добавить спонсора", callback_data="staff:sp_add"))
     kb.row(
         InlineKeyboardButton("🎁 +1 рейт", callback_data="staff:op_rew:scans:1"),
         InlineKeyboardButton("🎁 +2 рейта", callback_data="staff:op_rew:scans:2"),
@@ -7160,1657 +5487,354 @@ def build_sponsors_admin_screen():
     return "\n".join(lines), kb
 
 
-def build_promos_admin_screen():
-    rows = list_promocodes_db(limit=25)
-    lines = ["<b>🎁 Промокоды</b>\n"]
-    if not rows:
-        lines.append("<i>Промокодов пока нет.</i>")
-    else:
-        for code, ptype, val, max_u, used_u, exp_at, is_act, extra in rows:
-            st = "✅" if is_act else "⛔️"
-            rew = format_promo_reward(ptype, val, extra)
-            lim_s = f"{used_u}/{max_u}" if max_u > 0 else f"{used_u}/∞"
-            exp_s = format_time_left(exp_at) if exp_at > 0 else "∞"
-            lines.append(f"{st} <code>{html.escape(code)}</code> — {html.escape(rew)} | исп: {lim_s} | {exp_s}")
+def _build_sponsor_wizard_title_screen(state):
+    cid = state.get("chat_id") or ""
+    url = state.get("url") or ""
+    auto_title = (state.get("auto_title") or "").strip()
+    default_title = auto_title or cid or "Канал спонсора"
 
-    lines.append(
-        "\n<b>Команды создания и выдачи:</b>\n"
-        "• <code>. создать промокод награда КОД [лимит] [срок]</code>\n"
-        "  <i>Награды:</i> <code>20%</code>, <code>5сканов</code>, <code>30м</code>, <code>12ч</code>, "
-        "<code>3д</code>, <code>1нед</code>, <code>2мес</code>, <code>навсегда</code>, <code>тариф:pro7</code>\n"
-        "  <i>Пример:</i> <code>. создать промокод 12ч NIGHTPRO 50 2д</code>\n"
-        "• <code>. выдать промокод @user КОД</code> — применить юзеру\n"
-        "• <code>. удалить промокод КОД</code> — отключить"
+    target_line = f"<code>{html.escape(cid)}</code>\n🔗 <code>{html.escape(url)}</code>" if cid else f"🔗 <code>{html.escape(url)}</code>"
+    text = (
+        "<b>➕ Добавление спонсора — шаг 2 из 3</b>\n\n"
+        f"Канал/ссылка приняты:\n{target_line}\n\n"
+        "Отправь <b>название кнопки</b> для пользователей (например: <code>Наш спонсор</code>) "
+        "или нажми кнопку ниже, чтобы оставить название по умолчанию:"
     )
     kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("⬅️ В админ-панель", callback_data="staff:home"))
-    return "\n".join(lines), kb
+    kb.add(InlineKeyboardButton(f"✅ Оставить: {default_title[:36]}", callback_data="staff:sp_title_auto"))
+    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:sp_cancel"))
+    return text, kb
 
 
-def build_staff_help_text(user_id):
-    is_adm = is_admin(user_id)
-    txt = (
-        "<b>📖 Команды управления</b>\n\n"
-        "<b>Доступно админам и модераторам:</b>\n"
-        "• <code>. стата</code> — статистика и воронка конверсии\n"
-        "• <code>. про [фильтр]</code> — список PRO (все / друзья / неделя / месяц / 6мес / навсегда / купленные / промо / админ)\n"
-        "• <code>. инфо @user</code> — полная карточка пользователя\n"
-        "• <code>. юзеры [страница]</code> — список пользователей\n"
-        "• <code>. выдать @user 5</code> — выдать 5 сканов\n"
-        "• <code>. выдать про @user 7д</code> (или <code>12ч</code>, <code>30м</code>, для админа: <code>навсегда</code>)\n"
-        "• <code>. снять про @user</code> — снять PRO\n"
-        "• <code>. бан @user</code> / <code>. разбан @user</code>\n"
+def _build_sponsor_wizard_reward_screen(state):
+    cid = state.get("chat_id") or ""
+    url = state.get("url") or ""
+    title = state.get("title") or "Канал спонсора"
+    cur_cfg = get_op_reward_config()
+    cur_lbl = format_op_reward_label(cur_cfg)
+
+    mode_line = f"Канал: <code>{html.escape(cid)}</code>\n" if cid else "Режим: <i>только спецссылка</i>\n"
+    text = (
+        "<b>➕ Добавление спонсора — шаг 3 из 3</b>\n\n"
+        f"Название: <b>{html.escape(title)}</b>\n"
+        f"{mode_line}"
+        f"Ссылка: <code>{html.escape(url)}</code>\n\n"
+        f"Выбери <b>награду за подписку на все каналы</b> кнопкой ниже "
+        f"(сейчас: <b>{html.escape(cur_lbl)}</b>) или отправь свой вариант текстом "
+        "(например: <code>1</code>, <code>3</code>, <code>12ч</code>, <code>выкл</code>):"
     )
-    if is_adm:
-        txt += (
-            "\n<b>Только для владельца:</b>\n"
-            "• <code>. спонсоры</code> — список каналов ОП и настройка награды\n"
-            "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название [+1]</code>\n"
-            "• <code>. добавить спонсора https://t.me/+ссылка Название [+1]</code> — просто ссылка\n"
-            "• <code>. награда оп 1|2|24ч|выкл</code> — награда за подписку на все каналы\n"
-            "• <code>. новая волна оп</code> — открыть новую волну бонусов для старых юзеров\n"
-            "• <code>. спонсор вкл|выкл №</code> / <code>. удалить спонсора №</code>\n"
-            "• <code>. тарифы</code> — управление тарифами\n"
-            "• <code>. добавить тариф id знач зв руб Название [лимит/д]</code>\n"
-            "• <code>. цена id зв руб</code> / <code>. тариф вкл|выкл id</code> / <code>. удалить тариф id</code>\n"
-            "• <code>. модераторы</code> / <code>. добавить модератора @user</code> / <code>. снять модератора @user</code>\n"
-            "• <code>. промокоды</code> / <code>. создать промокод награда КОД [лимит] [срок]</code>\n"
-            "• <code>. выдать промокод @user КОД</code> / <code>. удалить промокод КОД</code>\n"
-            "• <code>. очистить кэш</code> — сброс кэша фото\n"
-            "• <code>. модель</code> — смена моделей Gemini\n"
-            "• <code>. рассылка</code> — массовая рассылка\n"
-            "• <code>. бэкап</code> / <code>. восстановить</code> — резервная копия БД"
-        )
-    return txt
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        InlineKeyboardButton("🎁 +1 рейт", callback_data="staff:sp_fin:scans:1"),
+        InlineKeyboardButton("🎁 +2 рейта", callback_data="staff:sp_fin:scans:2"),
+    )
+    kb.row(
+        InlineKeyboardButton("🎁 +3 рейта", callback_data="staff:sp_fin:scans:3"),
+        InlineKeyboardButton("👑 PRO 24ч", callback_data="staff:sp_fin:pro_sec:86400"),
+    )
+    kb.row(InlineKeyboardButton(f"🔄 Оставить текущую ({cur_lbl})"[:58], callback_data="staff:sp_fin:keep:0"))
+    kb.row(InlineKeyboardButton("⛔️ Без награды", callback_data="staff:sp_fin:none:0"))
+    kb.row(InlineKeyboardButton("❌ Отмена", callback_data="staff:sp_cancel"))
+    return text, kb
 
 
-def send_db_backup_to_chat(chat_id, caption_prefix="💾 Резервная копия БД"):
-    b_path = None
+def _finish_sponsor_wizard(chat_id, uid, state, reward_mode, reward_val=0, source_message=None):
+    clear_awaiting_sponsor(uid)
+    cid = state.get("chat_id") or ""
+    url = state.get("url") or ""
+    title = (state.get("title") or "").strip() or cid or "Канал спонсора"
+    chat_ok = bool(state.get("chat_ok"))
+
     try:
-        b_path, users_cnt, size_b = create_db_backup_file()
-        size_kb = size_b / 1024.0
-        with open(b_path, "rb") as f:
-            bot.send_document(
-                chat_id,
-                f,
-                caption=(
-                    f"<b>{html.escape(caption_prefix)}</b>\n"
-                    f"👥 Пользователей: <b>{users_cnt}</b>\n"
-                    f"📦 Размер: <b>{size_kb:.1f} КБ</b>"
-                ),
-                parse_mode="HTML",
-            )
-    except Exception as e:
-        log_error(f"send_db_backup_to_chat({chat_id}): {e}")
-        safe_send_message(chat_id, f"⚠️ Ошибка создания бэкапа: {html.escape(str(e))}")
-    finally:
-        if b_path and os.path.isfile(b_path):
-            try:
-                os.remove(b_path)
-            except OSError:
-                pass
+        sid = add_sponsor_db(cid, url, title)
+    except Exception as err:
+        send_or_edit_screen(
+            chat_id,
+            f"⚠️ Не удалось добавить спонсора: {html.escape(str(err))}",
+            source_message=source_message,
+        )
+        return
+
+    if reward_mode == "keep":
+        cur_cfg = get_op_reward_config()
+        reward_note = f"🎁 Награда за ОП осталась прежней: <b>{html.escape(format_op_reward_label(cur_cfg))}</b> (волна №{cur_cfg['wave']})."
+    elif reward_mode == "none":
+        set_op_reward_config("none", 0, bump_wave=False)
+        reward_note = "🎁 Награда за ОП: <b>отключена</b>."
+    else:
+        new_cfg = set_op_reward_config(reward_mode, int(reward_val), bump_wave=True)
+        reward_note = (
+            f"🎁 Награда за подписку на все каналы: <b>{html.escape(format_op_reward_label(new_cfg))}</b> "
+            f"(открыта <b>волна №{new_cfg['wave']}</b>)."
+        )
+
+    shown_url = url or (f"https://t.me/{cid.lstrip('@')}" if cid.startswith("@") else "")
+    warn = ""
+    if cid and not chat_ok:
+        warn = "\n\n⚠️ <i>Бот пока не видит этот канал — добавь бота администратором туда для автоматической проверки подписок!</i>"
+    elif not cid:
+        warn = "\n\nℹ️ <i>Добавлено в режиме «только ссылка»: кнопка покажется всем юзерам до подтверждения, без API-проверки подписки.</i>"
+
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("➕ Добавить ещё спонсора", callback_data="staff:sp_add"))
+    kb.add(InlineKeyboardButton("🤝 К списку спонсоров", callback_data="staff:sponsors"))
+    kb.add(InlineKeyboardButton("⬅️ В админ-панель", callback_data="staff:home"))
+
+    send_or_edit_screen(
+        chat_id,
+        f"✅ <b>Спонсор №{sid} успешно добавлен!</b>\n\n"
+        f"Название: <b>{html.escape(title)}</b>\n"
+        + (f"Канал: <code>{html.escape(cid)}</code>\n" if cid else "")
+        + f"Ссылка: <code>{html.escape(shown_url)}</code>\n"
+        f"{reward_note}{warn}",
+        reply_markup=kb,
+        source_message=source_message,
+    )
 
 
-def handle_dot_staff_command(message):
+def _handle_sponsor_wizard_text(message, text):
     uid = message.from_user.id
     chat_id = message.chat.id
-    if not is_staff(uid):
+    st = get_awaiting_sponsor(uid)
+    if not st:
         return False
 
-    raw = sanitize_command_text(message.text or "")
-    if not raw.startswith("."):
-        return False
-    body = sanitize_command_text(raw[1:])
-    if not body:
-        return False
+    step = st.get("step")
+    cancel_kb = InlineKeyboardMarkup(row_width=1)
+    cancel_kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:sp_cancel"))
 
-    low = body.lower()
-    is_adm = is_admin(uid)
+    if step == "target":
+        parts = text.split()
+        raw_first = parts[0].strip()
+        rest = parts[1:]
+        norm_cid = normalize_sponsor_chat_id(raw_first)
+        raw_first_url = normalize_tg_url(raw_first)
+        url_arg = ""
 
-    if low in ("помощь", "help", "команды"):
-        safe_send_message(chat_id, build_staff_help_text(uid), parse_mode="HTML")
-        return True
+        if norm_cid:
+            if rest and is_valid_button_url(normalize_tg_url(rest[0])):
+                url_arg = normalize_tg_url(rest[0])
+                rest = rest[1:]
+            elif norm_cid.startswith("-"):
+                set_awaiting_sponsor(uid, {"step": "url", "chat_id": norm_cid})
+                safe_send_message(
+                    chat_id,
+                    f"<b>➕ Добавление спонсора — шаг 1 из 3</b>\n\n"
+                    f"ID приватного канала принят: <code>{html.escape(norm_cid)}</code>\n"
+                    "Теперь отправь пригласительную ссылку на него (например: <code>https://t.me/+ссылка</code>):",
+                    parse_mode="HTML",
+                    reply_markup=cancel_kb,
+                )
+                return True
+            else:
+                url_arg = f"https://t.me/{norm_cid.lstrip('@')}"
+        elif is_valid_button_url(raw_first_url):
+            url_arg = raw_first_url
+        else:
+            safe_send_message(
+                chat_id,
+                "⚠️ Не распознал канал или ссылку.\n"
+                "Отправь <code>@channel</code>, ID (<code>-100...</code>) или ссылку <code>https://t.me/...</code>:",
+                parse_mode="HTML",
+                reply_markup=cancel_kb,
+            )
+            return True
 
-    if low in ("панель", "админ", "panel"):
-        t, kb = build_staff_panel(uid)
+        auto_title = ""
+        chat_ok = False
+        if norm_cid:
+            try:
+                ch_info = bot.get_chat(parse_chat_id_for_api(norm_cid))
+                chat_ok = True
+                auto_title = (getattr(ch_info, "title", "") or "").strip()[:64]
+            except Exception:
+                chat_ok = False
+
+        if rest:
+            title_inline = " ".join(rest).strip()[:64]
+            new_st = {
+                "step": "reward",
+                "chat_id": norm_cid,
+                "url": url_arg,
+                "title": title_inline,
+                "auto_title": auto_title,
+                "chat_ok": chat_ok,
+            }
+            set_awaiting_sponsor(uid, new_st)
+            t, kb = _build_sponsor_wizard_reward_screen(new_st)
+            safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
+            return True
+
+        new_st = {
+            "step": "title",
+            "chat_id": norm_cid,
+            "url": url_arg,
+            "auto_title": auto_title,
+            "chat_ok": chat_ok,
+        }
+        set_awaiting_sponsor(uid, new_st)
+        t, kb = _build_sponsor_wizard_title_screen(new_st)
         safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
         return True
 
-    if low in ("стата", "статистика", "stats"):
-        safe_send_message(chat_id, build_stats_text(), parse_mode="HTML")
-        return True
+    if step == "url":
+        parts = text.split()
+        u = normalize_tg_url(parts[0])
+        if not is_valid_button_url(u):
+            safe_send_message(
+                chat_id,
+                "⚠️ Укажи корректную ссылку, начинающуюся с <code>https://t.me/...</code>:",
+                parse_mode="HTML",
+                reply_markup=cancel_kb,
+            )
+            return True
 
-    if low == "про" or low.startswith("про "):
-        flt = body[3:].strip() if len(body) > 3 else "all"
-        t, kb = build_pro_list_screen(flt)
+        norm_cid = st.get("chat_id") or ""
+        auto_title = ""
+        chat_ok = False
+        if norm_cid:
+            try:
+                ch_info = bot.get_chat(parse_chat_id_for_api(norm_cid))
+                chat_ok = True
+                auto_title = (getattr(ch_info, "title", "") or "").strip()[:64]
+            except Exception:
+                chat_ok = False
+
+        rest = parts[1:]
+        if rest:
+            title_inline = " ".join(rest).strip()[:64]
+            new_st = {
+                "step": "reward",
+                "chat_id": norm_cid,
+                "url": u,
+                "title": title_inline,
+                "auto_title": auto_title,
+                "chat_ok": chat_ok,
+            }
+            set_awaiting_sponsor(uid, new_st)
+            t, kb = _build_sponsor_wizard_reward_screen(new_st)
+            safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
+            return True
+
+        new_st = {
+            "step": "title",
+            "chat_id": norm_cid,
+            "url": u,
+            "auto_title": auto_title,
+            "chat_ok": chat_ok,
+        }
+        set_awaiting_sponsor(uid, new_st)
+        t, kb = _build_sponsor_wizard_title_screen(new_st)
         safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
         return True
 
-    if low == "юзеры" or low.startswith("юзеры "):
-        arg = body[5:].strip() if len(body) > 5 else "1"
-        pg = int(arg) if arg.isdigit() else 1
-        t, kb = build_users_page_screen(pg)
+    if step == "title":
+        title = text.strip()[:64]
+        if not title:
+            safe_send_message(chat_id, "⚠️ Название не может быть пустым. Отправь текст:", reply_markup=cancel_kb)
+            return True
+        st["step"] = "reward"
+        st["title"] = title
+        set_awaiting_sponsor(uid, st)
+        t, kb = _build_sponsor_wizard_reward_screen(st)
         safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
         return True
 
-    if low.startswith("инфо "):
-        target_raw = body[5:].strip()
-        tid = resolve_target_user(target_raw)
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
+    if step == "reward":
+        low_r = text.strip().lower()
+        if low_r in ("оставить", "текущая", "пропустить", "skip", "keep"):
+            _finish_sponsor_wizard(chat_id, uid, st, "keep", 0)
             return True
-        flim, ptier, puntil, is_ad = get_user_access(tid)
-        scans, best_s, refs, uname, fname, banned, last_s, _ = get_user_profile_stats(tid)
-        pend = get_pending_referrals_count(tid)
-        psrc = get_user_pro_source(tid)
-        role = "👑 Владелец" if is_admin(tid) else ("🛡 Модератор" if is_moderator(tid) else "👤 Пользователь")
-        safe_send_message(
-            chat_id,
-            f"<b>👤 Карточка пользователя</b>\n\n"
-            f"ID: <code>{tid}</code>\n"
-            f"Имя: <b>{html.escape(fname or '—')}</b> (@{html.escape(uname or 'нет')})\n"
-            f"Роль: <b>{role}</b> | Бан: <b>{'ДА' if banned else 'нет'}</b> | 18+: <b>{'да' if is_ad else 'нет'}</b>\n"
-            f"{format_pro_status_line(tid, flim, ptier, puntil)}\n"
-            + (f"Источник PRO: <b>{html.escape(format_pro_source(psrc, ptier))}</b>\n" if ptier > 0 else "")
-            + f"Сканов всего: <b>{scans}</b> | Лучший: <b>{best_s:.1f}/10</b> | Последний: <b>{last_s:.1f}/10</b>\n"
-            f"Рефералы: <b>{refs}</b> (ждут 1-й скан: <b>{pend}</b>)",
-            parse_mode="HTML",
-        )
+        rtype, rval = parse_op_reward_token(text.split()[0], allow_plain_int=True)
+        if rtype is None:
+            safe_send_message(
+                chat_id,
+                "⚠️ Не понял формат награды. Нажми кнопку выше или напиши, например: <code>1</code>, <code>2</code>, <code>24ч</code>, <code>выкл</code> или <code>оставить</code>.",
+                parse_mode="HTML",
+                reply_markup=cancel_kb,
+            )
+            return True
+        _finish_sponsor_wizard(chat_id, uid, st, rtype, rval)
         return True
 
-    if low.startswith("бан "):
-        tid = resolve_target_user(body[4:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        if is_admin(tid) or (not is_adm and is_moderator(tid)):
-            safe_send_message(chat_id, "⛔️ Нельзя забанить администратора или модератора.")
-            return True
-        ensure_user(tid)
-        with db_conn() as conn:
-            conn.cursor().execute("UPDATE users SET is_banned = 1 WHERE user_id = ?", (tid,))
-        safe_send_message(chat_id, f"🚫 Пользователь <code>{tid}</code> забанен.", parse_mode="HTML")
-        return True
-
-    if low.startswith("разбан "):
-        tid = resolve_target_user(body[7:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        with db_conn() as conn:
-            conn.cursor().execute("UPDATE users SET is_banned = 0 WHERE user_id = ?", (tid,))
-        safe_send_message(chat_id, f"✅ Пользователь <code>{tid}</code> разбанен.", parse_mode="HTML")
-        return True
-
-    if low.startswith("снять про "):
-        tid = resolve_target_user(body[10:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        if is_admin(tid) and not is_adm:
-            safe_send_message(chat_id, "⛔️ Нельзя менять статус владельца.")
-            return True
+    return False
+# ... existing code ...
         with db_conn() as conn:
             conn.cursor().execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0 WHERE user_id = ?",
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
                 (tid,),
             )
         safe_send_message(chat_id, f"✅ PRO снят у пользователя <code>{tid}</code>.", parse_mode="HTML")
         return True
-
-    if low.startswith("выдать промокод "):
-        if not is_adm:
-            safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
-            return True
-        parts = body.split()
-        if len(parts) < 4:
-            safe_send_message(chat_id, "Формат: <code>. выдать промокод @user КОД</code>", parse_mode="HTML")
-            return True
-        tid = resolve_target_user(parts[2])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        code = parts[3].strip().upper()
-        ok, _, res_msg = activate_promocode_for_user(tid, code)
-        if ok:
-            safe_send_message(tid, res_msg, parse_mode="HTML")
-            safe_send_message(
-                chat_id,
-                f"✅ Промокод <code>{html.escape(code)}</code> применён пользователю <code>{tid}</code>.",
-                parse_mode="HTML",
-            )
-        else:
-            safe_send_message(chat_id, f"⚠️ Не удалось выдать: {res_msg}", parse_mode="HTML")
-        return True
-
-    if low.startswith("выдать про "):
-        parts = body.split()
-        if len(parts) < 3:
-            safe_send_message(
-                chat_id,
-                "Формат: <code>. выдать про @user 7д</code> (или <code>12ч</code>, <code>30м</code>, <code>навсегда</code>)",
-                parse_mode="HTML",
-            )
-            return True
-        tid = resolve_target_user(parts[2])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        dur_tok = parts[3].lower() if len(parts) >= 4 else "30д"
-        if dur_tok in ("навсегда", "life", "forever", "∞"):
-            if not is_adm:
-                safe_send_message(chat_id, "⛔️ Выдавать PRO Навсегда может только владелец.")
-                return True
+# ... existing code ...
             ensure_user(tid)
             with db_conn() as conn:
                 conn.cursor().execute(
-                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'admin', pro_daily_limit = 0, pro_reminded_until = 0 WHERE user_id = ?",
+                    "UPDATE users SET is_premium = 1, pro_tier = 2, pro_until = 0, pro_source = 'admin', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
                     (tid,),
                 )
             safe_send_message(tid, "💎 Администратор выдал тебе <b>PRO Навсегда</b>!", parse_mode="HTML")
             safe_send_message(chat_id, f"✅ Выдан <b>PRO Навсегда</b> пользователю <code>{tid}</code>.", parse_mode="HTML")
             return True
-
-        dur_sec = parse_promo_duration_token(dur_tok)
-        if dur_sec is None and dur_tok.isdigit():
-            dur_sec = int(dur_tok) * 86400
-        if not dur_sec:
-            safe_send_message(chat_id, "⚠️ Неверный срок. Пример: <code>30м</code>, <code>12ч</code>, <code>7д</code>, <code>1мес</code>.", parse_mode="HTML")
-            return True
-        if not is_adm and dur_sec > 30 * 86400:
-            safe_send_message(chat_id, "⛔️ Модератор может выдавать PRO максимум на 30 дней.")
-            return True
-
-        granted, new_until = grant_pro_seconds_to_user(tid, dur_sec, source="admin", tier=1)
-        if not granted:
-            safe_send_message(chat_id, "ℹ️ У пользователя уже активен PRO Навсегда.")
-            return True
-        safe_send_message(
-            tid,
-            f"👑 Тебе выдан <b>PRO на {format_duration_human(dur_sec)}</b> (до {format_datetime_from_ts(new_until)})!",
-            parse_mode="HTML",
-        )
-        safe_send_message(
-            chat_id,
-            f"✅ Выдан PRO на <b>{format_duration_human(dur_sec)}</b> юзеру <code>{tid}</code> (до {format_datetime_from_ts(new_until)}).",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("выдать "):
-        parts = body.split()
-        if len(parts) < 3 or not parts[2].isdigit():
-            safe_send_message(chat_id, "Формат: <code>. выдать @user 5</code>", parse_mode="HTML")
-            return True
-        tid = resolve_target_user(parts[1])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        amt = int(parts[2])
-        if not is_adm and amt > 100:
-            safe_send_message(chat_id, "⛔️ Модератор может выдать максимум 100 сканов за раз.")
-            return True
-        ensure_user(tid)
-        with db_conn() as conn:
-            conn.cursor().execute("UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?", (amt, tid))
-        safe_send_message(tid, f"⚡ На твой баланс начислено <b>+{amt} сканов</b>!", parse_mode="HTML")
-        safe_send_message(chat_id, f"✅ Начислено <b>+{amt} сканов</b> пользователю <code>{tid}</code>.", parse_mode="HTML")
-        return True
-
-    if not is_adm:
-        safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу бота.")
-        return True
-
-    if low in ("спонсоры", "оп", "sponsors"):
-        t, kb = build_sponsors_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-        return True
-
-    if low == "награда оп" or low.startswith("награда оп "):
-        arg = body[10:].strip() if len(body) > 10 else ""
-        if not arg:
-            cfg = get_op_reward_config()
-            safe_send_message(
-                chat_id,
-                f"🎁 <b>Текущая награда за подписку на все каналы:</b> <b>{html.escape(format_op_reward_label(cfg))}</b> "
-                f"(волна №{cfg['wave']})\n\n"
-                "<b>Как изменить:</b>\n"
-                "• <code>. награда оп 1</code> — +1 бесплатный рейт\n"
-                "• <code>. награда оп 2</code> — +2 бесплатных рейта\n"
-                "• <code>. награда оп 24ч</code> — PRO на 24 часа\n"
-                "• <code>. награда оп выкл</code> — без награды\n"
-                "• <code>. новая волна оп</code> — разрешить старым юзерам забрать бонус повторно",
-                parse_mode="HTML",
-            )
-            return True
-
-        parts_rew = arg.split()
-        bump = False
-        tok = parts_rew[0]
-        if len(parts_rew) >= 2 and parts_rew[0].lower() in ("новая", "new", "волна"):
-            bump = True
-            tok = parts_rew[1]
-        elif len(parts_rew) >= 2 and parts_rew[1].lower() in ("новая", "new", "волна"):
-            bump = True
-
-        rtype, rval = parse_op_reward_token(tok, allow_plain_int=True)
-        if rtype is None:
-            safe_send_message(
-                chat_id,
-                "⚠️ Неверный формат награды. Примеры: <code>. награда оп 1</code>, <code>. награда оп 2</code>, "
-                "<code>. награда оп 24ч</code>, <code>. награда оп выкл</code>.",
-                parse_mode="HTML",
-            )
-            return True
-
-        new_cfg = set_op_reward_config(rtype, rval, bump_wave=bump)
-        wave_note = (
-            f"\n🔄 Запущена <b>волна №{new_cfg['wave']}</b> — забрать бонус смогут все юзеры!"
-            if bump
-            else f"\n<i>Волна №{new_cfg['wave']}. Чтобы старые юзеры тоже смогли забрать бонус за новых спонсоров, отправь</i> <code>. новая волна оп</code>."
-        )
-        safe_send_message(
-            chat_id,
-            f"✅ Награда за подписку на все каналы обновлена: <b>{html.escape(format_op_reward_label(new_cfg))}</b>!{wave_note}",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low in ("новая волна оп", "обновить награду оп", "сбросить награду оп"):
-        new_cfg = bump_op_reward_wave()
-        safe_send_message(
-            chat_id,
-            f"🔄 <b>Запущена новая волна бонусов ОП (волна №{new_cfg['wave']})!</b>\n"
-            f"Текущая награда: <b>{html.escape(format_op_reward_label(new_cfg))}</b>.\n"
-            "Теперь даже те, кто забирал прошлый бонус, смогут получить награду после подписки на все актуальные каналы (1 раз на волну).",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("добавить спонсора "):
-        parts = body.split()
-        if len(parts) < 3:
-            safe_send_message(
-                chat_id,
-                "Формат (в конце можно сразу указать награду: <code>+1</code>, <code>+2</code>, <code>24ч</code>):\n"
-                "• Канал + спецссылка: <code>. добавить спонсора @channel https://t.me/+ссылка Название +1</code>\n"
-                "• Приватный + спецссылка: <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>\n"
-                "• Публичный канал: <code>. добавить спонсора @channel Название +1</code>\n"
-                "• Просто ссылка: <code>. добавить спонсора https://t.me/+ссылка Название +1</code>",
-                parse_mode="HTML",
-            )
-            return True
-
-        raw_first = parts[2].strip()
-        tail = parts[3:]
-        url_arg = ""
-        norm_cid = normalize_sponsor_chat_id(raw_first)
-        raw_first_url = normalize_tg_url(raw_first)
-
-        if norm_cid:
-            if tail and normalize_tg_url(tail[0]).lower().startswith(("https://", "http://")):
-                url_arg = normalize_tg_url(tail[0])
-                tail = tail[1:]
-        elif raw_first_url.lower().startswith(("https://", "http://")):
-            url_arg = raw_first_url
-        else:
-            safe_send_message(
-                chat_id,
-                "⚠️ Укажи <code>@channel</code>, числовой ID (<code>-100...</code>) или ссылку <code>https://t.me/...</code>.",
-                parse_mode="HTML",
-            )
-            return True
-
-        reward_note = ""
-        if tail:
-            cand_rtype, cand_rval = parse_op_reward_token(tail[-1], allow_plain_int=False)
-            if cand_rtype is not None:
-                tail = tail[:-1]
-                new_cfg = set_op_reward_config(cand_rtype, cand_rval, bump_wave=(cand_rtype != "none"))
-                if cand_rtype == "none":
-                    reward_note = "\n🎁 Награда за ОП: <b>отключена</b>."
-                else:
-                    reward_note = (
-                        f"\n🎁 Награда за подписку на все каналы: <b>{html.escape(format_op_reward_label(new_cfg))}</b> "
-                        f"(открыта <b>волна №{new_cfg['wave']}</b>)."
-                    )
-
-        title_arg = " ".join(tail).strip()
-
-        if norm_cid:
-            chat_ok = False
-            try:
-                ch_info = bot.get_chat(parse_chat_id_for_api(norm_cid))
-                chat_ok = True
-                if not title_arg and getattr(ch_info, "title", ""):
-                    title_arg = ch_info.title.strip()
-            except Exception:
-                chat_ok = False
-
-            try:
-                sid = add_sponsor_db(norm_cid, url_arg, title_arg)
-                shown_url = url_arg or f"https://t.me/{norm_cid.lstrip('@')}"
-                warn = (
-                    ""
-                    if chat_ok
-                    else "\n\n⚠️ <i>Бот пока не видит этот канал — не забудь добавить бота администратором туда для проверки подписок!</i>"
-                )
-                mode_note = (
-                    "\n📊 <i>Кнопка ведёт по спецссылке (спонсор увидит приход), а бот проверяет реальную подписку.</i>"
-                    if url_arg
-                    else ""
-                )
-                safe_send_message(
-                    chat_id,
-                    f"✅ Спонсор <b>№{sid}</b> добавлен!\n"
-                    f"Канал: <b>{html.escape(title_arg or norm_cid)}</b> (<code>{html.escape(norm_cid)}</code>)\n"
-                    f"Ссылка: <code>{html.escape(shown_url)}</code>{reward_note}{mode_note}{warn}",
-                    parse_mode="HTML",
-                )
-            except Exception as err:
-                safe_send_message(chat_id, f"⚠️ Ошибка: {html.escape(str(err))}")
-            return True
-
-        try:
-            sid = add_sponsor_db("", url_arg, title_arg)
-            safe_send_message(
-                chat_id,
-                f"✅ Спонсор <b>№{sid}</b> добавлен (по спецссылке)!\n"
-                f"Название: <b>{html.escape(title_arg or 'Канал спонсора')}</b>\n"
-                f"Ссылка: <code>{html.escape(url_arg)}</code>{reward_note}\n\n"
-                "ℹ️ <i>Без ID канала бот не сможет проверить подписку через API, но покажет кнопку всем юзерам до подтверждения. "
-                "Если нужна строгая проверка подписки + учёт по спецссылке, добавляй в формате:</i>\n"
-                "<code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>",
-                parse_mode="HTML",
-            )
-        except Exception as err:
-            safe_send_message(chat_id, f"⚠️ Ошибка: {html.escape(str(err))}")
-        return True
-
-    if low.startswith("удалить спонсора "):
-        arg = body[17:].strip().lstrip("№" + chr(35))
-        ok = delete_sponsor_db(arg)
-        safe_send_message(
-            chat_id,
-            f"🗑 Спонсор <code>{html.escape(arg)}</code> удалён." if ok else "❌ Спонсор не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("спонсор вкл ") or low.startswith("спонсор выкл "):
-        parts = body.split()
-        if len(parts) < 3:
-            safe_send_message(chat_id, "Формат: <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>", parse_mode="HTML")
-            return True
-        enable = parts[1].lower() == "вкл"
-        arg = parts[2].strip().lstrip("№" + chr(35))
-        ok = toggle_sponsor_active_db(arg, enable)
-        safe_send_message(
-            chat_id,
-            f"{'✅ Спонсор включён' if enable else '⛔️ Спонсор отключён'}: <code>{html.escape(arg)}</code>."
-            if ok
-            else "❌ Спонсор не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low in ("очистить кэш", "сбросить кэш", "очистить кеш", "сбросить кеш", "clear cache"):
-        cleared = cache_clear_all()
-        safe_send_message(
-            chat_id,
-            f"🗑 Кэш фото очищен (удалено записей: <b>{cleared}</b>).",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low in ("тарифы", "plans"):
-        t, kb = build_plans_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-        return True
-
-    if low == "сбросить тарифы":
-        reset_plans_to_default_db()
-        safe_send_message(chat_id, "✅ Тарифы сброшены к стандартным настройкам.")
-        return True
-
-    if low.startswith("добавить тариф "):
-        parts = body.split()
-        if len(parts) < 7:
-            safe_send_message(
-                chat_id,
-                "Формат:\n<code>. добавить тариф id значение зв руб Название [лимит/д]</code>\n"
-                "Пример:\n<code>. добавить тариф pro14 14д 280 349 ⚡ PRO 14 дней 12/д</code>",
-                parse_mode="HTML",
-            )
-            return True
-        pid = parts[2].strip().lower()
-        val_tok = parts[3].strip().lower()
-        if not (parts[4].isdigit() and parts[5].isdigit()):
-            safe_send_message(chat_id, "⚠️ Цены в звёздах и рублях должны быть целыми числами.")
-            return True
-        stars_p, rub_p = int(parts[4]), int(parts[5])
-        tail = parts[6:]
-        daily_lim = 0
-        m_dl = re.fullmatch(r"(\d{1,3})/(?:д|дн|d)", tail[-1].lower())
-        if m_dl and len(tail) >= 2:
-            daily_lim = int(m_dl.group(1))
-            tail = tail[:-1]
-        title = " ".join(tail).strip()
-
-        m_sc = re.fullmatch(r"(\d{1,4})(?:скан(?:а|ов)?|scans?|s)", val_tok)
-        m_hr = re.fullmatch(r"(\d{1,4})(?:ч|час|часа|часов|h)", val_tok)
-        m_dy = re.fullmatch(r"(\d{1,4})(?:д|дн|дня|дней|d)", val_tok)
-        m_wk = re.fullmatch(r"(\d{1,3})(?:н|нед|w)", val_tok)
-        m_mo = re.fullmatch(r"(\d{1,3})(?:мес|mo)", val_tok)
-
-        if m_sc:
-            ptype, amount = "pack", int(m_sc.group(1))
-        elif val_tok in ("навсегда", "life", "pro_life", "∞"):
-            ptype, amount = "pro_life", 0
-        elif m_hr:
-            ptype, amount = "pro_hours", int(m_hr.group(1))
-        elif m_wk:
-            ptype, amount = ("pro7" if int(m_wk.group(1)) == 1 else "pro30"), int(m_wk.group(1)) * 7
-        elif m_mo:
-            ptype, amount = "pro30", int(m_mo.group(1)) * 30
-        elif m_dy:
-            days = int(m_dy.group(1))
-            ptype, amount = ("pro7" if days <= 7 else "pro30"), days
-        else:
-            safe_send_message(
-                chat_id,
-                "⚠️ Непонятное значение тарифа. Используй: <code>10сканов</code>, <code>24ч</code>, <code>14д</code>, <code>1мес</code> или <code>навсегда</code>.",
-                parse_mode="HTML",
-            )
-            return True
-
-        try:
-            saved_id = upsert_plan_db(pid, title, stars_p, rub_p, ptype, amount=amount, daily_limit=daily_lim)
-            safe_send_message(
-                chat_id,
-                f"✅ Тариф <code>{html.escape(saved_id)}</code> сохранён: <b>{html.escape(title)}</b> — <b>{stars_p}⭐ / {rub_p}₽</b>.",
-                parse_mode="HTML",
-            )
-        except Exception as err:
-            safe_send_message(chat_id, f"⚠️ Ошибка: {html.escape(str(err))}")
-        return True
-
-    if low.startswith("цена "):
-        parts = body.split()
-        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
-            safe_send_message(chat_id, "Формат: <code>. цена pack5 75 89</code>", parse_mode="HTML")
-            return True
-        ok = update_plan_prices_db(parts[1], stars=int(parts[2]), rub=int(parts[3]))
-        safe_send_message(
-            chat_id,
-            f"✅ Цена тарифа <code>{html.escape(parts[1])}</code> обновлена: <b>{parts[2]}⭐ / {parts[3]}₽</b>."
-            if ok
-            else "❌ Тариф с таким ID не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("тариф вкл ") or low.startswith("тариф выкл "):
-        parts = body.split()
-        if len(parts) < 3:
-            safe_send_message(chat_id, "Формат: <code>. тариф вкл id</code> / <code>. тариф выкл id</code>", parse_mode="HTML")
-            return True
-        enable = parts[1].lower() == "вкл"
-        ok = toggle_plan_active_db(parts[2], enable)
-        safe_send_message(
-            chat_id,
-            f"{'✅ Тариф включён' if enable else '⛔️ Тариф скрыт'}: <code>{html.escape(parts[2])}</code>."
-            if ok
-            else "❌ Тариф не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("удалить тариф "):
-        pid = body[14:].strip().lower()
-        ok = delete_plan_db(pid)
-        safe_send_message(
-            chat_id,
-            f"🗑 Тариф <code>{html.escape(pid)}</code> удалён." if ok else "❌ Тариф не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low in ("модераторы", "моды", "mods"):
-        t, kb = build_mods_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-        return True
-
-    if low.startswith("добавить модератора "):
-        tid = resolve_target_user(body[20:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден (он должен хотя бы раз нажать /start).")
-            return True
-        if is_admin(tid):
-            safe_send_message(chat_id, "ℹ️ Этот пользователь уже является владельцем.")
-            return True
-        add_moderator_db(tid, added_by=uid)
-        safe_send_message(tid, "🛡 Тебе выданы права <b>Модератора</b>! Используй кнопку панели в /start или <code>. помощь</code>.", parse_mode="HTML")
-        safe_send_message(chat_id, f"✅ Пользователь <code>{tid}</code> назначен модератором.", parse_mode="HTML")
-        return True
-
-    if low.startswith("снять модератора "):
-        tid = resolve_target_user(body[17:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        removed = remove_moderator_db(tid)
-        if removed:
-            safe_send_message(tid, "ℹ️ Твои права модератора сняты.")
-            safe_send_message(chat_id, f"✅ Модератор <code>{tid}</code> снят.", parse_mode="HTML")
-        else:
-            safe_send_message(chat_id, "ℹ️ Этот пользователь не был модератором.")
-        return True
-
-    if low in ("промокоды", "промо", "promos"):
-        t, kb = build_promos_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-        return True
-
-    if low.startswith("создать промокод "):
-        parts = body.split()
-        if len(parts) < 4:
-            safe_send_message(
-                chat_id,
-                "Формат: <code>. создать промокод награда КОД [лимит] [срок]</code>\n"
-                "Пример: <code>. создать промокод 12ч NIGHT12 100 3д</code>",
-                parse_mode="HTML",
-            )
-            return True
-        ptype, val, extra = parse_promo_reward_token(parts[2])
-        if not ptype:
-            safe_send_message(
-                chat_id,
-                "⚠️ Неверная награда. Допустимо: <code>20%</code>, <code>5сканов</code>, "
-                "<code>30м</code>, <code>12ч</code>, <code>7д</code>, <code>1мес</code>, <code>навсегда</code>, <code>тариф:pro7</code>.",
-                parse_mode="HTML",
-            )
-            return True
-        code = parts[3].strip().upper()
-        if not re.fullmatch(r"[A-Z0-9_\-]{2,24}", code):
-            safe_send_message(chat_id, "⚠️ Код должен состоять из латиницы и цифр (2–24 символа).")
-            return True
-
-        max_uses, dur_sec = 0, 0
-        for opt in parts[4:]:
-            if opt.isdigit() and max_uses == 0:
-                max_uses = int(opt)
-            else:
-                parsed_d = parse_promo_duration_token(opt)
-                if parsed_d:
-                    dur_sec = parsed_d
-
-        exp_at = create_promocode_db(code, ptype, val, max_uses=max_uses, duration_sec=dur_sec, extra_data=extra)
-        rew_str = format_promo_reward(ptype, val, extra)
-        safe_send_message(
-            chat_id,
-            f"✅ Промокод <code>{html.escape(code)}</code> создан!\n"
-            f"Награда: <b>{html.escape(rew_str)}</b>\n"
-            f"Лимит: <b>{max_uses if max_uses > 0 else '∞'}</b> | Срок: <b>{format_time_left(exp_at)}</b>",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low.startswith("удалить промокод "):
-        code = body[17:].strip().upper()
-        ok = deactivate_promocode_db(code)
-        safe_send_message(
-            chat_id,
-            f"🗑 Промокод <code>{html.escape(code)}</code> отключён." if ok else "❌ Промокод не найден.",
-            parse_mode="HTML",
-        )
-        return True
-
-    if low == "модель" or low.startswith("модель "):
-        arg = body[6:].strip()
-        if arg:
-            parsed = parse_models_input(arg)
-            if not parsed:
-                safe_send_message(chat_id, "⚠️ Некорректное имя модели.")
-                return True
-            saved = set_active_models(parsed)
-            safe_send_message(chat_id, f"✅ Активные модели: <code>{html.escape(', '.join(saved))}</code>", parse_mode="HTML")
-            return True
-        set_awaiting_model(uid)
-        kb = InlineKeyboardMarkup(row_width=1)
-        for m in PRESET_MODELS:
-            kb.add(InlineKeyboardButton(f"🤖 {m}", callback_data=f"model:set:{m}"))
-        kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:home"))
-        safe_send_message(
-            chat_id,
-            f"🧠 Текущие модели: <code>{html.escape(', '.join(get_active_models()))}</code>\n\n"
-            "Выбери пресет кнопкой или отправь имя модели текстом:",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        return True
-
-    if low == "рассылка":
-        clear_pending_modes(uid)
-        with _broadcast_lock:
-            _broadcast_state[uid] = {"step": "await_content"}
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("❌ Отмена", callback_data="bcast:cancel"))
-        safe_send_message(
-            chat_id,
-            "📢 <b>Режим рассылки</b>\nПришли сообщение (текст, фото или пост) для рассылки всем пользователям:",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        return True
-
-    if low in ("бэкап", "backup"):
-        send_db_backup_to_chat(chat_id)
-        return True
-
-    if low in ("восстановить", "restore"):
-        clear_pending_modes(uid)
-        set_awaiting_restore(uid)
-        safe_send_message(
-            chat_id,
-            "📥 <b>Восстановление базы данных</b>\n"
-            "Пришли файл резервной копии <code>.db</code> документом в течение 10 минут.",
-            parse_mode="HTML",
-        )
-        return True
-
-    return False
-
-
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    clear_pending_modes(uid)
-
-    referrer_id = None
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) == 2:
-        arg = parts[1].strip()
-        if arg.startswith("ref_") and arg[4:].isdigit():
-            referrer_id = int(arg[4:])
-        elif arg.startswith("buy_"):
-            plan_id = arg[4:].strip().lower()
-            register_user_if_new(message.from_user, referrer_id=None)
-            if is_user_banned(uid):
-                return
-            if get_plan_any(plan_id):
-                send_stars_invoice_for_plan(chat_id, uid, plan_id)
-                return
-
-    register_user_if_new(message.from_user, referrer_id=referrer_id)
-    if is_user_banned(uid):
-        safe_send_message(chat_id, "🚫 Доступ к боту ограничен.")
-        return
-
-    _, _, _, is_adult = get_user_access(uid)
-    if not is_adult and not is_staff(uid):
-        safe_send_message(
-            chat_id,
-            "<b>Добро пожаловать в ADONIS PSL!</b>\n\n"
-            "Бот предназначен строго для пользователей <b>18+</b>.\n"
-            "Подтверди свой возраст, чтобы открыть меню и приступить к анализу:",
-            parse_mode="HTML",
-            reply_markup=build_adult_confirm_kb(),
-        )
-        return
-
-    send_main_menu(chat_id, uid)
-
-
-@bot.message_handler(commands=["buy", "shop", "pro_buy"])
-def cmd_buy(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    clear_pending_modes(uid)
-    t, kb = build_buy_screen(uid, tab="pro")
-    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.message_handler(commands=["ref", "invite"])
-def cmd_ref(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    clear_pending_modes(uid)
-    t, kb = build_ref_screen(uid)
-    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.message_handler(commands=["me", "profile"])
-def cmd_me(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    clear_pending_modes(uid)
-    t, kb = build_me_screen(uid)
-    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.message_handler(commands=["scale"])
-def cmd_scale(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    t, kb = build_scale_screen(get_user_gender(uid))
-    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.message_handler(commands=["promo"])
-def cmd_promo(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) == 2 and parts[1].strip():
-        _, _, res_msg = activate_promocode_for_user(uid, parts[1].strip())
-        safe_send_message(message.chat.id, res_msg, parse_mode="HTML", reply_markup=build_main_menu_kb(uid))
-        return
-    clear_pending_modes(uid)
-    set_awaiting_promo(uid)
-    kb = InlineKeyboardMarkup()
-    kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
-    safe_send_message(
-        message.chat.id,
-        "🎁 <b>Активация промокода</b>\nОтправь промокод ответным сообщением:",
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
-
-
-@bot.message_handler(commands=["battle"])
-def cmd_battle(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    if is_user_banned(uid):
-        return
-    clear_pending_modes(uid)
-    g = get_user_gender(uid)
-    set_awaiting_battle(uid, gender=g, msg1=None)
-    t, kb = build_battle_prompt_screen(g, has_first=False)
-    safe_send_message(message.chat.id, t, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.message_handler(commands=["admin", "panel", "stats", "pro", "plans", "mods", "sponsors", "promos", "backup", "restore"])
-def cmd_staff_slash(message):
-    touch_user(message.from_user)
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    if not is_staff(uid):
-        return
-    cmd = (message.text or "").split()[0].lstrip("/").split("@")[0].lower()
-    if cmd in ("admin", "panel"):
-        t, kb = build_staff_panel(uid)
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "stats":
-        safe_send_message(chat_id, build_stats_text(), parse_mode="HTML")
-    elif cmd == "pro":
-        arg = (message.text or "").split(maxsplit=1)[1].strip() if " " in (message.text or "") else "all"
-        t, kb = build_pro_list_screen(arg)
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "plans" and is_admin(uid):
-        t, kb = build_plans_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "mods" and is_admin(uid):
-        t, kb = build_mods_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "sponsors" and is_admin(uid):
-        t, kb = build_sponsors_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "promos" and is_admin(uid):
-        t, kb = build_promos_admin_screen()
-        safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-    elif cmd == "backup" and is_admin(uid):
-        send_db_backup_to_chat(chat_id)
-    elif cmd == "restore" and is_admin(uid):
-        clear_pending_modes(uid)
-        set_awaiting_restore(uid)
-        safe_send_message(chat_id, "📥 Пришли файл <code>.db</code> документом для восстановления БД.", parse_mode="HTML")
-
-
-@bot.pre_checkout_query_handler(func=lambda q: True)
-def handle_pre_checkout(query):
-    try:
-        payload = query.invoice_payload or ""
-        parts = payload.split(":")
-        if len(parts) < 3 or parts[0] != "plan" or not get_plan_any(parts[1]):
-            bot.answer_pre_checkout_query(query.id, ok=False, error_message="Тариф больше не доступен.")
-            return
-        bot.answer_pre_checkout_query(query.id, ok=True)
-    except Exception as e:
-        log_error(f"pre_checkout error: {e}")
-
-
-@bot.message_handler(content_types=["successful_payment"])
-def handle_successful_payment(message):
-    sp = message.successful_payment
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    payload = sp.invoice_payload or ""
-    parts = payload.split(":")
-    if len(parts) < 3 or parts[0] != "plan":
-        return
-
-    plan_id = parts[1]
-    promo_code = parts[3] if len(parts) >= 4 else ""
-    charge_id = sp.telegram_payment_charge_id or f"xtr_{uid}_{int(time.time())}"
-    if not record_stars_payment(charge_id, uid, plan_id, int(sp.total_amount)):
-        return
-
-    plan = get_plan_any(plan_id)
-    if not plan:
-        return
-    apply_plan_to_user(uid, plan_id)
-    if promo_code:
-        consume_discount_promo(uid, promo_code)
-
-    safe_send_message(
-        chat_id,
-        f"✅ <b>Оплата Stars прошла успешно!</b>\n\n"
-        f"Активирован тариф: <b>{html.escape(plan['title'])}</b> ({sp.total_amount} ⭐).\n"
-        "Можешь сразу отправлять фото на анализ!",
-        parse_mode="HTML",
-        reply_markup=build_main_menu_kb(uid),
-    )
-    for adm in ADMIN_IDS:
-        safe_send_message(
-            adm,
-            f"⭐ <b>Оплата Stars</b>\nЮзер: <code>{uid}</code>\n"
-            f"Тариф: <b>{html.escape(plan['title'])}</b> ({sp.total_amount} ⭐)",
-            parse_mode="HTML",
-        )
-
-
-def _run_growth_plan_async(chat_id, user_id, photo_hash):
-    try:
-        cached = cache_get(photo_hash)
-        if not cached:
-            safe_send_message(chat_id, "⚠️ Отчёт устарел в кэше — сделай свежий скан.")
-            return
-        scores_t, full_t, _, _, existing_plan, _, _, _ = cached
-        if existing_plan:
-            for chunk in split_long_html(f"<b>📈 Персональный план роста (30 дней)</b>\n\n{html.escape(existing_plan)}"):
-                safe_send_message(chat_id, chunk, parse_mode="HTML")
-            return
-
-        gender = "f" if is_female_hash(photo_hash) else "m"
-        report_ctx = f"{scores_t}\n\n{full_t}"[:3800]
-        prompt = get_growth_plan_prompt(gender).format(report_context=report_ctx)
-        raw, err = call_gemini_text(prompt, temperature=0.35, max_tokens=2000)
-        if err or not raw:
-            safe_send_message(chat_id, "⚠️ Не удалось сгенерировать план роста. Попробуй через минуту.")
-            return
-        plan_clean = clean_ai_text(raw)
-        cache_set_growth_plan(photo_hash, plan_clean)
-        for chunk in split_long_html(f"<b>📈 Персональный план роста (30 дней)</b>\n\n{html.escape(plan_clean)}"):
-            safe_send_message(chat_id, chunk, parse_mode="HTML")
-    finally:
-        with _growth_busy_lock:
-            _growth_busy.discard((user_id, photo_hash))
-
-
-def _run_share_card_async(chat_id, user_id, photo_hash):
-    try:
-        cached = cache_get(photo_hash)
-        if not cached:
-            safe_send_message(chat_id, "⚠️ Отчёт не найден в кэше — отправь фото ещё раз.")
-            return
-        scores_t, _, _, _, _, share_fid, metrics_j, src_fid = cached
-        if share_fid:
-            try:
-                bot.send_photo(chat_id, share_fid, caption="📤 Карточка готова — можно отправить другу или в сторис!")
-                return
-            except Exception:
-                pass
-
-        if not src_fid:
-            safe_send_message(chat_id, "⚠️ Исходное фото не сохранилось для этого отчёта — сделай новый скан.")
-            return
-
-        raw_bytes = download_telegram_image_bytes(src_fid)
-        proc_bytes, _ = preprocess_image_bytes(raw_bytes)
-        gender = "f" if is_female_hash(photo_hash) else "m"
-        metrics = deserialize_metrics(metrics_j) or extract_metrics_fallback(scores_t, gender=gender)
-        if not metrics:
-            safe_send_message(chat_id, "⚠️ Не удалось собрать данные для карточки.")
-            return
-
-        geom = analyze_face_geometry(proc_bytes, gender=gender)
-        share_bytes = render_share_card(
-            proc_bytes,
-            metrics,
-            bot_username=get_bot_username(),
-            geom=geom,
-            get_font_fn=get_font,
-            crop_portrait_fn=crop_portrait_with_mesh,
-        )
-        with io.BytesIO(share_bytes) as bio:
-            bio.name = "adonis_share.jpg"
-            sent = bot.send_photo(
-                chat_id,
-                bio,
-                caption="📤 Карточка готова — можно отправить другу или в сторис!",
-            )
-        if sent and getattr(sent, "photo", None):
-            cache_set_share_file_id(photo_hash, sent.photo[-1].file_id)
-    except Exception as e:
-        log_error(f"_run_share_card_async({user_id}): {e}")
-        safe_send_message(chat_id, "⚠️ Не удалось сгенерировать карточку. Попробуй ещё раз.")
-    finally:
-        with _share_busy_lock:
-            _share_busy.discard((user_id, photo_hash))
-
-
-def _run_rerate_async(chat_id, user_id, photo_hash):
-    status_msg = safe_send_message(chat_id, "🔄 <b>Переоцениваю фото без кэша...</b>", parse_mode="HTML")
-    try:
-        cached = cache_get(photo_hash)
-        if not cached:
-            if status_msg:
-                safe_edit_text("⚠️ Запись не найдена в кэше — отправь фото заново.", chat_id, status_msg.message_id)
-            return
-        src_fid = cached[7]
-        if not src_fid:
-            if status_msg:
-                safe_edit_text("⚠️ Для этой записи не сохранён file_id исходного фото — отправь его заново.", chat_id, status_msg.message_id)
-            return
-
-        raw_bytes = download_telegram_image_bytes(src_fid)
-        proc_bytes, _ = preprocess_image_bytes(raw_bytes)
-        gender = "f" if is_female_hash(photo_hash) else "m"
-        prof_mode = is_profile_hash(photo_hash)
-
-        if prof_mode:
-            res = run_profile_analysis_core(proc_bytes, gender=gender, source_file_id=src_fid, bypass_cache=True)
-            if not res["ok"]:
-                if status_msg:
-                    safe_edit_text(f"⚠️ {html.escape(res['error'])}", chat_id, status_msg.message_id, parse_mode="HTML")
-                return
-            score = res.get("final_score")
-            cat = res.get("category") or ""
-            g_badge = "👩 Женский" if gender == "f" else "👨 Мужской"
-            caption = (
-                f"<b>📐 Боковой профиль PRO • {g_badge}</b> <i>(переоценка без кэша)</i>\n"
-                f"Итог профиля: <b>{float(score):.1f}/10 — {html.escape(cat)}</b>"
-                if score is not None
-                else "<b>📐 Боковой профиль PRO (переоценка)</b>"
-            )
-            kb = build_post_scan_kb(res["photo_hash"], is_profile=True, viewer_is_staff=True)
-            with io.BytesIO(res["card_bytes"]) as bio:
-                bio.name = "adonis_profile_rerate.jpg"
-                sent = bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=kb)
-            if sent and getattr(sent, "photo", None):
-                cache_set_card_file_id(res["photo_hash"], sent.photo[-1].file_id)
-        else:
-            res = run_front_analysis_core(proc_bytes, gender=gender, source_file_id=src_fid, bypass_cache=True)
-            if not res["ok"]:
-                if status_msg:
-                    safe_edit_text(f"⚠️ {html.escape(res['error'])}", chat_id, status_msg.message_id, parse_mode="HTML")
-                return
-            caption = build_front_result_caption(gender, res.get("metrics") or {}, delta=None, is_rerate=True)
-            kb = build_post_scan_kb(res["photo_hash"], is_profile=False, viewer_is_staff=True)
-            with io.BytesIO(res["card_bytes"]) as bio:
-                bio.name = "adonis_rerate.jpg"
-                sent = bot.send_photo(chat_id, bio, caption=caption, parse_mode="HTML", reply_markup=kb)
-            if sent and getattr(sent, "photo", None):
-                cache_set_card_file_id(res["photo_hash"], sent.photo[-1].file_id)
-
-        if status_msg:
-            safe_delete_message(chat_id, status_msg.message_id)
-    except Exception as e:
-        log_error(f"_run_rerate_async({user_id}): {e}")
-        if status_msg:
-            safe_edit_text("⚠️ Ошибка переоценки фото.", chat_id, status_msg.message_id)
-    finally:
-        with _rerate_busy_lock:
-            _rerate_busy.discard((user_id, photo_hash))
-
-
-def _run_broadcast_async(admin_id, chat_id, from_chat_id, msg_id):
-    with db_conn() as conn:
-        user_ids = [r[0] for r in conn.cursor().execute("SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0").fetchall()]
-    ok_cnt, fail_cnt = 0, 0
-    for target_uid in user_ids:
-        try:
-            bot.copy_message(target_uid, from_chat_id, msg_id)
-            ok_cnt += 1
-        except Exception:
-            fail_cnt += 1
-        time.sleep(0.05)
-    safe_send_message(
-        chat_id,
-        f"📢 <b>Рассылка завершена!</b>\n✅ Доставлено: <b>{ok_cnt}</b>\n❌ Не доставлено: <b>{fail_cnt}</b>",
-        parse_mode="HTML",
-    )
-
-
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callbacks(call):
-    uid = call.from_user.id
-    chat_id = call.message.chat.id
-    src_msg = call.message
-    data = call.data or ""
-    touch_user(call.from_user)
-
-    if is_user_banned(uid):
-        safe_answer_cb(call.id, "Доступ ограничен.", show_alert=True)
-        return
-
-    if not check_rate_limit(uid, "cb", min_interval=0.45, max_per_min=35):
-        safe_answer_cb(call.id, "Слишком быстро, подожди секунду.")
-        return
-
-    if data == "adult:confirm":
-        set_user_adult(uid)
-        safe_answer_cb(call.id, "Возраст подтверждён!")
-        send_main_menu(chat_id, uid, source_message=src_msg)
-        return
-
-    if data == "op:check":
-        _, api_missing, unverified_missing, unverified_all_ids = check_user_required_subscriptions(
-            uid, bypass_staff=False
-        )
-        if api_missing:
-            shown_missing = api_missing + unverified_missing
-            m_str = ", ".join(ch["title"] for ch in api_missing)[:130]
-            safe_answer_cb(
-                call.id,
-                f"Подпишись на: {m_str} и нажми «Проверить» ещё раз!",
-                show_alert=True,
-            )
-            t, kb = build_op_gate_screen(shown_missing, user_id=uid)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if unverified_all_ids:
-            add_user_op_confirmed_ids(uid, unverified_all_ids)
-
-        bonus_note = ""
-        if is_op_reward_available_for_user(uid):
-            granted_ok, rew_txt = claim_op_reward(uid)
-            if granted_ok and rew_txt:
-                bonus_note = f"\n🎁 Начислен бонус за подписку: <b>{html.escape(rew_txt)}</b>!"
-
-        safe_answer_cb(call.id, "Подписка подтверждена!", show_alert=True)
-        send_or_edit_screen(
-            chat_id,
-            "✅ <b>Подписка подтверждена!</b>\n"
-            f"Доступ к оценке открыт — можешь сразу отправить фото анфас или выбрать режим в меню.{bonus_note}",
-            reply_markup=build_main_menu_kb(uid),
-            source_message=src_msg,
-        )
-        return
-
-    if data == "menu:home":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        send_main_menu(chat_id, uid, source_message=src_msg)
-        return
-
-    if data == "menu:front":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        g = get_user_gender(uid)
-        t, kb = build_front_prompt_screen(g)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:profile_scan" or data.startswith("prof_card:"):
-        clear_pending_modes(uid)
-        _, pro_tier, _, _ = get_user_access(uid)
-        if pro_tier <= 0 and not is_staff(uid):
-            safe_answer_cb(call.id, "Анализ бокового профиля доступен только с подпиской PRO!", show_alert=True)
-            t, kb = build_buy_screen(uid, tab="pro")
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-        if data.startswith("prof_card:"):
-            ph = data.split(":", 1)[1]
-            if is_valid_photo_hash(ph):
-                g = "f" if is_female_hash(ph) else "m"
-                set_user_gender(uid, g)
-            else:
-                g = get_user_gender(uid)
-        else:
-            g = get_user_gender(uid)
-        safe_answer_cb(call.id)
-        set_awaiting_profile(uid, gender=g)
-        t, kb = build_profile_prompt_screen(g)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:battle":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        g = get_user_gender(uid)
-        set_awaiting_battle(uid, gender=g, msg1=None)
-        t, kb = build_battle_prompt_screen(g, has_first=False)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data.startswith("toggle_g:"):
-        mode = data.split(":", 1)[1]
-        cur_g = get_user_gender(uid)
-        new_g = "f" if cur_g == "m" else "m"
-        set_user_gender(uid, new_g)
-        g_lbl = "👩 Женская" if new_g == "f" else "👨 Мужская"
-        safe_answer_cb(call.id, f"Шкала: {g_lbl}")
-        if mode == "front":
-            clear_pending_modes(uid)
-            t, kb = build_front_prompt_screen(new_g)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        elif mode == "profile":
-            _, pro_tier, _, _ = get_user_access(uid)
-            if pro_tier <= 0 and not is_staff(uid):
-                t, kb = build_buy_screen(uid, tab="pro")
-                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-                return
-            set_awaiting_profile(uid, gender=new_g)
-            t, kb = build_profile_prompt_screen(new_g)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        elif mode == "battle":
-            b_item, _ = get_awaiting_battle(uid)
-            msg1 = b_item.get("msg1") if b_item else None
-            set_awaiting_battle(uid, gender=new_g, msg1=msg1)
-            t, kb = build_battle_prompt_screen(new_g, has_first=bool(msg1))
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        else:
-            send_main_menu(chat_id, uid, source_message=src_msg)
-        return
-
-    if data.startswith("pickg:"):
-        parts = data.split(":")
-        if len(parts) == 3:
-            mode, g = parts[1], normalize_gender(parts[2])
-            set_user_gender(uid, g)
-            g_lbl = "👩 Женская" if g == "f" else "👨 Мужская"
-            safe_answer_cb(call.id, f"Выбрана {g_lbl} шкала")
-            if mode == "front":
-                clear_pending_modes(uid)
-                t, kb = build_front_prompt_screen(g)
-                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            elif mode == "profile":
-                _, pro_tier, _, _ = get_user_access(uid)
-                if pro_tier <= 0 and not is_staff(uid):
-                    t, kb = build_buy_screen(uid, tab="pro")
-                    send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-                    return
-                set_awaiting_profile(uid, gender=g)
-                t, kb = build_profile_prompt_screen(g)
-                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            elif mode == "battle":
-                set_awaiting_battle(uid, gender=g, msg1=None)
-                t, kb = build_battle_prompt_screen(g, has_first=False)
-                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data.startswith("setg:"):
-        g = normalize_gender(data.split(":", 1)[1])
-        set_user_gender(uid, g)
-        safe_answer_cb(call.id, "Шкала переключена!")
-        t, kb = build_me_screen(uid)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:buy":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        t, kb = build_buy_screen(uid, tab="pro")
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data.startswith("buy:tab:"):
-        tab = data.split(":", 2)[2]
-        safe_answer_cb(call.id)
-        t, kb = build_buy_screen(uid, tab=tab)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:ref":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        t, kb = build_ref_screen(uid)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:me":
-        clear_pending_modes(uid)
-        safe_answer_cb(call.id)
-        t, kb = build_me_screen(uid)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:scale":
-        safe_answer_cb(call.id)
-        t, kb = build_scale_screen(get_user_gender(uid))
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data.startswith("scale:"):
-        g = normalize_gender(data.split(":", 1)[1])
-        safe_answer_cb(call.id)
-        t, kb = build_scale_screen(g)
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "menu:promo":
-        clear_pending_modes(uid)
-        set_awaiting_promo(uid)
-        safe_answer_cb(call.id)
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("❌ Отмена", callback_data="menu:home"))
-        send_or_edit_screen(
-            chat_id,
-            "<b>🎁 Ввод промокода</b>\n\nОтправь свой промокод текстовым сообщением:",
-            reply_markup=kb,
-            source_message=src_msg,
-        )
-        return
-
-    if data == "menu:channel_bonus":
-        safe_answer_cb(call.id)
-        if not is_channel_bonus_enabled():
-            return
-        if not is_op_reward_available_for_user(uid):
-            safe_send_message(chat_id, "✅ Ты уже получил текущий бонус за подписку.")
-            return
-        t, kb = build_channel_bonus_screen()
-        send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-        return
-
-    if data == "channel:check":
-        channels = get_required_bonus_channels()
-        if not channels:
-            safe_answer_cb(call.id)
-            return
-        if not is_op_reward_available_for_user(uid):
-            safe_answer_cb(call.id, "Текущий бонус уже получен!", show_alert=True)
-            return
-
-        _, api_missing, _, unverified_all_ids = check_user_required_subscriptions(
-            uid, bypass_staff=False
-        )
-        if api_missing:
-            m_str = ", ".join(ch["title"] for ch in api_missing)[:130]
-            safe_answer_cb(
-                call.id,
-                f"Подпишись на: {m_str} и нажми ещё раз!",
-                show_alert=True,
-            )
-            return
-
-        if unverified_all_ids:
-            add_user_op_confirmed_ids(uid, unverified_all_ids)
-
-        granted_ok, rew_txt = claim_op_reward(uid)
-        if granted_ok and rew_txt:
-            safe_answer_cb(call.id, f"Начислено: {rew_txt}!", show_alert=True)
-            send_main_menu(chat_id, uid, source_message=src_msg)
-        else:
-            safe_answer_cb(call.id, "Бонус уже был получен.", show_alert=True)
-        return
-
-    if data.startswith("buy:plan:"):
-        pid = data.split(":", 2)[2]
-        plan = get_plan_any(pid)
-        if not plan:
-            safe_answer_cb(call.id, "Тариф больше не доступен.", show_alert=True)
-            return
-        pr = get_plan_pricing(pid, user_id=uid)
-        safe_answer_cb(call.id)
-        back_tab = "packs" if plan["type"] == "pack" else "pro"
-        kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(
-            InlineKeyboardButton(
-                f"⭐ Оплатить Stars ({pr['stars']} ⭐)",
-                callback_data=f"pay:stars:{pid}",
-            )
-        )
-        if crypto_client.is_enabled():
-            kb.add(
-                InlineKeyboardButton(
-                    f"🤖 Оплатить @CryptoBot ({pr['rub']} ₽)",
-                    callback_data=f"pay:crypto:{pid}",
-                )
-            )
-        sup_url = get_support_url()
-        if sup_url:
-            kb.add(InlineKeyboardButton("💬 Оплата картой / Поддержка", url=sup_url))
-        kb.add(InlineKeyboardButton("⬅️ К тарифам", callback_data=f"buy:tab:{back_tab}"))
-
-        promo_note = (
-            f"\n🎁 Скидка <b>-{pr['discount_pct']}%</b> (<code>{html.escape(pr['promo_code'])}</code>)"
-            if pr["promo_code"]
-            else ""
-        )
-        hit_note = " 🔥 ХИТ" if pid in HIT_PLAN_IDS else ""
-        send_or_edit_screen(
-            chat_id,
-            f"<b>{html.escape(plan['title'])}{hit_note}</b>\n\n"
-            f"{html.escape(plan.get('desc') or '')}{promo_note}\n\n"
-            f"Цена: <b>{pr['stars']} ⭐</b> или <b>{pr['rub']} ₽</b>\n"
-            "Выбери удобный способ оплаты:",
-            reply_markup=kb,
-            source_message=src_msg,
-        )
-        return
-
-    if data.startswith("pay:stars:"):
-        pid = data.split(":", 2)[2]
-        safe_answer_cb(call.id)
-        send_stars_invoice_for_plan(chat_id, uid, pid)
-        return
-
-    if data.startswith("pay:crypto:"):
-        pid = data.split(":", 2)[2]
-        safe_answer_cb(call.id, "Создаю счёт...")
-        send_crypto_invoice_for_plan(chat_id, uid, pid)
-        return
-
-    if data == "buy:my_invoices":
-        safe_answer_cb(call.id)
-        invs = get_active_crypto_invoices_for_user(uid)
-        if not invs:
-            safe_send_message(chat_id, "Нет активных неоплаченных счетов.")
-            return
-        kb = InlineKeyboardMarkup(row_width=1)
-        lines = ["<b>🧾 Твои активные счета CryptoBot:</b>\n"]
-        for inv_id, pid, _, rub_amt, pay_url, exp_at in invs[:5]:
-            p = get_plan_any(pid)
-            t_name = p["title"] if p else pid
-            lines.append(f"• №{inv_id} — <b>{html.escape(t_name)}</b> ({rub_amt} ₽, осталось {format_time_left(exp_at)})")
-            kb.add(InlineKeyboardButton(f"🔄 Проверить №{inv_id}", callback_data=f"crypto:check:{inv_id}"))
-        kb.add(InlineKeyboardButton("⬅️ К тарифам", callback_data="buy:tab:pro"))
-        send_or_edit_screen(chat_id, "\n".join(lines), reply_markup=kb, source_message=src_msg)
-        return
-
-    if data.startswith("crypto:check:"):
-        inv_id_s = data.split(":", 2)[2]
-        if not inv_id_s.isdigit():
-            safe_answer_cb(call.id)
-            return
-        inv_id = int(inv_id_s)
-        row = get_crypto_invoice_by_id(inv_id)
-        if not row or row[1] != uid:
-            safe_answer_cb(call.id, "Счёт не найден.", show_alert=True)
-            return
-        if row[5] == "paid":
-            safe_answer_cb(call.id, "Счёт уже оплачен и зачислен!", show_alert=True)
-            return
-        items, err = crypto_client.get_invoices([inv_id])
-        if err or not items:
-            safe_answer_cb(call.id, "Не удалось проверить статус. Попробуй через пару секунд.", show_alert=True)
-            return
-        st = (items[0].get("status") or "").lower()
-        if st == "paid":
-            safe_answer_cb(call.id, "Оплата подтверждена!", show_alert=True)
-            on_crypto_invoice_paid(inv_id, items[0])
-        elif st == "expired":
-            mark_crypto_invoice_status(inv_id, "expired")
-            safe_answer_cb(call.id, "Срок действия счёта истёк.", show_alert=True)
-        else:
-            safe_answer_cb(call.id, "Оплата ещё не поступила. Заверши перевод в @CryptoBot.", show_alert=True)
-        return
-
-    if data.startswith("crypto:cancel:"):
-        inv_id_s = data.split(":", 2)[2]
-        if inv_id_s.isdigit():
-            inv_id = int(inv_id_s)
-            row = get_crypto_invoice_by_id(inv_id)
-            if row and row[1] == uid and row[5] == "active":
-                mark_crypto_invoice_status(inv_id, "cancelled")
-                crypto_client.delete_invoice(inv_id)
-                safe_answer_cb(call.id, "Счёт отменён.")
-                send_or_edit_screen(chat_id, "❌ Счёт отменён.", source_message=src_msg)
-                return
-        safe_answer_cb(call.id)
-        return
-
-    if data.startswith("detail:"):
-        ph = data.split(":", 1)[1]
-        if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Отчёт устарел — сделай свежий скан.", show_alert=True)
-            return
-        cached = cache_get(ph)
-        if not cached:
-            safe_answer_cb(call.id, "Отчёт устарел в кэше — отправь фото заново.", show_alert=True)
-            return
-        safe_answer_cb(call.id)
-        scores_t, full_t = cached[0], cached[1]
-        txt = f"<b>📋 Подробный анатомический разбор</b>\n\n{html.escape(scores_t)}"
-        if full_t:
-            txt += f"\n\n{html.escape(full_t)}"
-        for chunk in split_long_html(txt):
-            safe_send_message(chat_id, chunk, parse_mode="HTML")
-        return
-
-    if data.startswith("growth:"):
-        ph = data.split(":", 1)[1]
-        if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Отчёт устарел — сделай свежий скан.", show_alert=True)
-            return
-        _, pro_tier, _, _ = get_user_access(uid)
-        if pro_tier <= 0 and not is_staff(uid):
-            safe_answer_cb(call.id, "Персональный план роста доступен только в PRO!", show_alert=True)
-            t, kb = build_buy_screen(uid, tab="pro")
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-        if not cache_get(ph):
-            safe_answer_cb(call.id, "Отчёт устарел в кэше — сделай свежий скан.", show_alert=True)
-            return
-        with _growth_busy_lock:
-            if (uid, ph) in _growth_busy:
-                safe_answer_cb(call.id, "План уже готовится...")
-                return
-            _growth_busy.add((uid, ph))
-        safe_answer_cb(call.id, "Готовлю план роста...")
-        threading.Thread(target=_run_growth_plan_async, args=(chat_id, uid, ph), daemon=True).start()
-        return
-
-    if data.startswith("share:"):
-        ph = data.split(":", 1)[1]
-        if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Отчёт устарел — отправь фото заново.", show_alert=True)
-            return
-        if not cache_get(ph):
-            safe_answer_cb(call.id, "Отчёт устарел в кэше — сделай свежий скан.", show_alert=True)
-            return
-        with _share_busy_lock:
-            if (uid, ph) in _share_busy:
-                safe_answer_cb(call.id, "Карточка уже создаётся...")
-                return
-            _share_busy.add((uid, ph))
-        safe_answer_cb(call.id, "Рисую карточку для сторис...")
-        threading.Thread(target=_run_share_card_async, args=(chat_id, uid, ph), daemon=True).start()
-        return
-
-    if data.startswith("rerate:"):
-        if not is_staff(uid):
-            safe_answer_cb(call.id, "Доступно только персоналу.", show_alert=True)
-            return
-        ph = data.split(":", 1)[1]
-        if not is_valid_photo_hash(ph):
-            safe_answer_cb(call.id, "Некорректный хэш отчёта.", show_alert=True)
-            return
-        cached = cache_get(ph)
-        if not cached or not cached[7]:
-            safe_answer_cb(call.id, "Запись устарела в кэше — отправь фото заново.", show_alert=True)
-            return
-        with _rerate_busy_lock:
-            if (uid, ph) in _rerate_busy:
-                safe_answer_cb(call.id, "Уже переоценивается...")
-                return
-            _rerate_busy.add((uid, ph))
-        safe_answer_cb(call.id, "Переоцениваю без кэша...")
-        threading.Thread(target=_run_rerate_async, args=(chat_id, uid, ph), daemon=True).start()
-        return
-
-    if data.startswith("staff:") or data.startswith("model:") or data.startswith("bcast:"):
-        if not is_staff(uid):
-            safe_answer_cb(call.id, "Нет прав.", show_alert=True)
-            return
-
-        if data == "staff:home":
-            clear_pending_modes(uid)
-            safe_answer_cb(call.id)
-            t, kb = build_staff_panel(uid)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if data == "staff:stats":
-            safe_answer_cb(call.id)
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("🔄 Обновить", callback_data="staff:stats"))
-            kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            send_or_edit_screen(chat_id, build_stats_text(), reply_markup=kb, source_message=src_msg)
-            return
-
-        if data == "staff:help":
-            safe_answer_cb(call.id)
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            send_or_edit_screen(chat_id, build_staff_help_text(uid), reply_markup=kb, source_message=src_msg)
-            return
-
-        if data.startswith("staff:pro:"):
-            flt = data.split(":", 2)[2]
-            safe_answer_cb(call.id)
-            t, kb = build_pro_list_screen(flt)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if data.startswith("staff:users:"):
-            pg_s = data.split(":", 2)[2]
-            pg = int(pg_s) if pg_s.isdigit() else 1
-            safe_answer_cb(call.id)
-            t, kb = build_users_page_screen(pg)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if not is_admin(uid):
-            safe_answer_cb(call.id, "Доступно только владельцу.", show_alert=True)
-            return
-
-        if data == "staff:plans":
-            safe_answer_cb(call.id)
-            t, kb = build_plans_admin_screen()
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
+# ... existing code ...
         if data == "staff:sponsors":
+            clear_awaiting_sponsor(uid)
             safe_answer_cb(call.id)
             t, kb = build_sponsors_admin_screen()
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
+        if data == "staff:sp_add":
+            clear_pending_modes(uid)
+            set_awaiting_sponsor(uid, {"step": "target"})
+            safe_answer_cb(call.id)
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:sp_cancel"))
+            send_or_edit_screen(
+                chat_id,
+                "<b>➕ Добавление спонсора — шаг 1 из 3</b>\n\n"
+                "Отправь ссылку на канал, <code>@username</code> или ID (можно сразу с спецссылкой через пробел):\n"
+                "• Публичный канал: <code>@channel</code>\n"
+                "• Канал + спецссылка (учёт прихода + проверка): <code>@channel https://t.me/+ссылка</code>\n"
+                "• Приватный + спецссылка: <code>-1001234567890 https://t.me/+ссылка</code>\n"
+                "• Просто спецссылка: <code>https://t.me/+ссылка</code>",
+                reply_markup=kb,
+                source_message=src_msg,
+            )
+            return
+
+        if data == "staff:sp_cancel":
+            clear_awaiting_sponsor(uid)
+            safe_answer_cb(call.id, "Отменено")
+            t, kb = build_sponsors_admin_screen()
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
+        if data == "staff:sp_title_auto":
+            st = get_awaiting_sponsor(uid)
+            if not st or st.get("step") != "title":
+                safe_answer_cb(call.id, "Сессия добавления истекла — начни заново.", show_alert=True)
+                return
+            default_title = (st.get("auto_title") or st.get("chat_id") or "Канал спонсора")[:64]
+            st["step"] = "reward"
+            st["title"] = default_title
+            set_awaiting_sponsor(uid, st)
+            safe_answer_cb(call.id)
+            t, kb = _build_sponsor_wizard_reward_screen(st)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
+        if data.startswith("staff:sp_fin:"):
+            parts = data.split(":")
+            if len(parts) == 4 and parts[3].isdigit():
+                st = get_awaiting_sponsor(uid)
+                if not st or st.get("step") != "reward":
+                    safe_answer_cb(call.id, "Сессия добавления истекла — начни заново.", show_alert=True)
+                    return
+                safe_answer_cb(call.id, "Спонсор сохранён!")
+                _finish_sponsor_wizard(chat_id, uid, st, parts[2], int(parts[3]), source_message=src_msg)
+                return
+            safe_answer_cb(call.id)
             return
 
         if data.startswith("staff:sp_toggle:"):
@@ -8851,289 +5875,14 @@ def handle_callbacks(call):
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
+        if data == "staff:promos":
+            safe_answer_cb(call.id)
+            t, kb = build_promos_admin_screen()
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
         if data == "staff:mods":
-            safe_answer_cb(call.id)
-            t, kb = build_mods_admin_screen()
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if data == "staff:models":
-            safe_answer_cb(call.id)
-            set_awaiting_model(uid)
-            kb = InlineKeyboardMarkup(row_width=1)
-            for m in PRESET_MODELS:
-                kb.add(InlineKeyboardButton(f"🤖 {m}", callback_data=f"model:set:{m}"))
-            kb.add(InlineKeyboardButton("⬅️ В панель", callback_data="staff:home"))
-            send_or_edit_screen(
-                chat_id,
-                f"<b>🤖 Модели ИИ</b>\nАктивные: <code>{html.escape(', '.join(get_active_models()))}</code>\n\n"
-                "Нажми на пресет или отправь список моделей текстом:",
-                reply_markup=kb,
-                source_message=src_msg,
-            )
-            return
-
-        if data.startswith("model:set:"):
-            m_name = data.split(":", 2)[2]
-            saved = set_active_models([m_name])
-            clear_awaiting_model(uid)
-            safe_answer_cb(call.id, f"Выбрана модель {m_name}")
-            t, kb = build_staff_panel(uid)
-            send_or_edit_screen(
-                chat_id,
-                f"✅ Активная модель: <code>{html.escape(', '.join(saved))}</code>\n\n{t}",
-                reply_markup=kb,
-                source_message=src_msg,
-            )
-            return
-
-        if data == "staff:clearcache":
-            cleared = cache_clear_all()
-            safe_answer_cb(call.id, f"Очищено записей: {cleared}", show_alert=True)
-            t, kb = build_staff_panel(uid)
-            send_or_edit_screen(
-                chat_id,
-                f"🗑 Кэш фото очищен (удалено: <b>{cleared}</b>).\n\n{t}",
-                reply_markup=kb,
-                source_message=src_msg,
-            )
-            return
-
-        if data == "staff:backup":
-            safe_answer_cb(call.id, "Создаю бэкап...")
-            send_db_backup_to_chat(chat_id)
-            return
-
-        if data == "staff:restore":
-            clear_pending_modes(uid)
-            set_awaiting_restore(uid)
-            safe_answer_cb(call.id)
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("❌ Отмена", callback_data="staff:home"))
-            send_or_edit_screen(
-                chat_id,
-                "📥 <b>Восстановление базы данных</b>\n\n"
-                "Отправь файл резервной копии <code>.db</code> документом в течение 10 минут.",
-                reply_markup=kb,
-                source_message=src_msg,
-            )
-            return
-
-        if data == "staff:broadcast":
-            clear_pending_modes(uid)
-            with _broadcast_lock:
-                _broadcast_state[uid] = {"step": "await_content"}
-            safe_answer_cb(call.id)
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("❌ Отмена", callback_data="bcast:cancel"))
-            send_or_edit_screen(
-                chat_id,
-                "📢 <b>Режим рассылки</b>\nПришли сообщение (текст, фото или пост) — я покажу предпросмотр перед отправкой.",
-                reply_markup=kb,
-                source_message=src_msg,
-            )
-            return
-
-        if data == "bcast:cancel":
-            clear_broadcast_state(uid)
-            safe_answer_cb(call.id, "Рассылка отменена.")
-            t, kb = build_staff_panel(uid)
-            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
-            return
-
-        if data == "bcast:confirm":
-            with _broadcast_lock:
-                st = _broadcast_state.pop(uid, None)
-            if not st or st.get("step") != "confirm":
-                safe_answer_cb(call.id, "Сессия рассылки истекла.")
-                return
-            safe_answer_cb(call.id, "Рассылка запущена!")
-            send_or_edit_screen(
-                chat_id,
-                "🚀 Рассылка запущена в фоне. По завершении придёт отчёт.",
-                source_message=src_msg,
-            )
-            threading.Thread(
-                target=_run_broadcast_async,
-                args=(uid, chat_id, st["from_chat_id"], st["message_id"]),
-                daemon=True,
-            ).start()
-            return
-
-
-@bot.message_handler(content_types=["photo", "document"])
-def handle_media_messages(message):
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    touch_user(message.from_user)
-
-    if is_user_banned(uid):
-        return
-
-    if is_admin(uid) and is_awaiting_broadcast(uid):
-        with _broadcast_lock:
-            _broadcast_state[uid] = {
-                "step": "confirm",
-                "from_chat_id": chat_id,
-                "message_id": message.message_id,
-            }
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.row(
-            InlineKeyboardButton("✅ Разослать всем", callback_data="bcast:confirm"),
-            InlineKeyboardButton("❌ Отмена", callback_data="bcast:cancel"),
-        )
-        safe_send_message(chat_id, "Подтвердить рассылку этого сообщения всем пользователям?", reply_markup=kb)
-        return
-
-    if is_admin(uid) and is_awaiting_restore(uid) and getattr(message, "document", None):
-        doc = message.document
-        fname = (getattr(doc, "file_name", "") or "").lower()
-        if fname.endswith(".db") or fname.endswith(".sqlite") or fname.endswith(".sqlite3"):
-            clear_awaiting_restore(uid)
-            if getattr(doc, "file_size", 0) and doc.file_size > MAX_DB_RESTORE_SIZE:
-                safe_send_message(chat_id, "⚠️ Файл БД слишком большой (макс. 50 МБ).")
-                return
-            tmp_path = os.path.join(tempfile.gettempdir(), f"restore_{uid}_{int(time.time())}.db")
-            try:
-                finfo = bot.get_file(doc.file_id)
-                data = bot.download_file(finfo.file_path)
-                with open(tmp_path, "wb") as f:
-                    f.write(data)
-                ok, u_cnt, s_cnt, err = restore_db_from_file(tmp_path)
-                if ok:
-                    safe_send_message(
-                        chat_id,
-                        f"✅ <b>База данных восстановлена!</b>\n👥 Юзеров: <b>{u_cnt}</b> | 📸 Сканов: <b>{s_cnt}</b>",
-                        parse_mode="HTML",
-                    )
-                else:
-                    safe_send_message(chat_id, f"❌ Ошибка восстановления: {html.escape(err)}")
-            except Exception as e:
-                safe_send_message(chat_id, f"❌ Ошибка загрузки БД: {html.escape(str(e))}")
-            finally:
-                if os.path.isfile(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-            return
-
-    if not check_rate_limit(uid, "media", min_interval=1.0, max_per_min=15):
-        return
-
-    _, _, _, is_adult = get_user_access(uid)
-    if not is_adult and not is_staff(uid):
-        safe_send_message(
-            chat_id,
-            "⚠️ Сначала подтверди, что тебе есть 18 лет:",
-            reply_markup=build_adult_confirm_kb(),
-        )
-        return
-
-    file_id, file_err = _extract_image_file_id(message)
-    if file_err or not file_id:
-        safe_send_message(chat_id, f"⚠️ {file_err or 'Пришли фото изображением.'}")
-        return
-
-    if not ensure_op_subscribed(chat_id, uid):
-        return
-
-    battle_item, battle_exp = get_awaiting_battle(uid)
-    if battle_exp:
-        safe_send_message(chat_id, "⏳ Время ожидания баттла истекло — запускаю обычный анализ анфас.")
-    elif battle_item is not None:
-        mg_id = getattr(message, "media_group_id", None)
-        if mg_id and battle_item.get("msg1") is None:
-            with _battle_album_lock:
-                if mg_id not in _battle_album_buf:
-                    _battle_album_buf[mg_id] = {
-                        "user_id": uid,
-                        "chat_id": chat_id,
-                        "gender": battle_item["gender"],
-                        "files": [file_id],
-                    }
-                    threading.Thread(target=_flush_battle_album, args=(mg_id,), daemon=True).start()
-                else:
-                    _battle_album_buf[mg_id]["files"].append(file_id)
-            return
-
-        if battle_item.get("msg1") is None:
-            set_awaiting_battle(uid, gender=battle_item["gender"], msg1=file_id)
-            t, kb = build_battle_prompt_screen(battle_item["gender"], has_first=True)
-            safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
-            return
-        else:
-            pop_awaiting_battle(uid)
-            start_battle_job(chat_id, uid, battle_item["msg1"], file_id, battle_item["gender"])
-            return
-
-    is_prof, prof_exp, prof_gender = pop_awaiting_profile(uid)
-    if prof_exp:
-        safe_send_message(chat_id, "⏳ Время ожидания профиля истекло — анализирую как обычный анфас.")
-        is_prof = False
-
-    if not acquire_user(uid):
-        safe_send_message(chat_id, "⏳ Твоё прошлое фото ещё анализируется. Дождись результата!")
-        return
-
-    ok_consume, pro_tier, used_pro, used_extra, is_staff_free = _consume_single_scan_or_reject(chat_id, uid)
-    if not ok_consume:
-        release_user(uid)
-        return
-
-    priority = get_user_priority(uid, pro_tier)
-    q_len = _scan_queue.qsize()
-    prio_tag = "⚡ PRO-приоритет" if priority <= 2 else (f"позиция в очереди: {q_len + 1}" if q_len > 0 else "обработка")
-    gender = prof_gender if is_prof else get_user_gender(uid)
-    mode_lbl = "📐 Анализирую боковой профиль PRO..." if is_prof else "🧬 Сканирую 500 точек..."
-    status_msg = safe_send_message(chat_id, f"<b>{mode_lbl}</b> ({prio_tag})", parse_mode="HTML")
-
-    task = {
-        "kind": "profile" if is_prof else "front",
-        "chat_id": chat_id,
-        "user_id": uid,
-        "file_id": file_id,
-        "gender": gender,
-        "status_msg_id": status_msg.message_id if status_msg else None,
-        "used_pro": used_pro,
-        "used_extra": used_extra,
-        "is_staff_free": is_staff_free,
-    }
-    if not enqueue_scan_task(task, priority):
-        _refund_task(task)
-        release_user(uid)
-        if status_msg:
-            safe_edit_text("⚠️ Очередь временно переполнена. Скан возвращён на баланс.", chat_id, status_msg.message_id)
-
-
-@bot.message_handler(content_types=["text"])
-def handle_text_messages(message):
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    touch_user(message.from_user)
-
-    if is_user_banned(uid):
-        return
-
-    text = sanitize_command_text(message.text or "")
-    if not text:
-        return
-
-    if is_admin(uid) and is_awaiting_broadcast(uid):
-        with _broadcast_lock:
-            _broadcast_state[uid] = {
-                "step": "confirm",
-                "from_chat_id": chat_id,
-                "message_id": message.message_id,
-            }
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.row(
-            InlineKeyboardButton("✅ Разослать всем", callback_data="bcast:confirm"),
-            InlineKeyboardButton("❌ Отмена", callback_data="bcast:cancel"),
-        )
-        safe_send_message(chat_id, "Подтвердить рассылку этого сообщения всем пользователям?", reply_markup=kb)
-        return
-
+# ... existing code ...
     if is_admin(uid) and is_awaiting_model(uid) and not text.startswith("."):
         clear_awaiting_model(uid)
         parsed = parse_models_input(text)
@@ -9144,233 +5893,11 @@ def handle_text_messages(message):
         safe_send_message(chat_id, f"✅ Активные модели обновлены: <code>{html.escape(', '.join(saved))}</code>", parse_mode="HTML")
         return
 
+    if is_admin(uid) and is_awaiting_sponsor(uid) and not text.startswith("."):
+        if _handle_sponsor_wizard_text(message, text):
+            return
+
     if is_staff(uid) and text.startswith("."):
         if handle_dot_staff_command(message):
             return
-
-    if is_awaiting_promo(uid):
-        clear_awaiting_promo(uid)
-        _, _, res_msg = activate_promocode_for_user(uid, text)
-        safe_send_message(chat_id, res_msg, parse_mode="HTML", reply_markup=build_main_menu_kb(uid))
-        return
-
-    safe_send_message(
-        chat_id,
-        "📸 Отправь <b>фото лица анфас</b> для анализа или выбери нужный раздел в меню:",
-        parse_mode="HTML",
-        reply_markup=build_main_menu_kb(uid),
-    )
-
-
-def setup_bot_commands():
-    try:
-        bot.set_my_commands(
-            [
-                BotCommand("start", "Главное меню"),
-                BotCommand("buy", "Тарифы и PRO"),
-                BotCommand("battle", "Баттл 1 на 1"),
-                BotCommand("me", "Мой профиль и баланс"),
-                BotCommand("ref", "Бесплатный PRO за друзей"),
-                BotCommand("promo", "Ввести промокод"),
-                BotCommand("scale", "Шкала PSL (1.0–10.0)"),
-            ],
-            scope=BotCommandScopeDefault(),
-        )
-        for adm in ADMIN_IDS:
-            try:
-                bot.set_my_commands(
-                    [
-                        BotCommand("start", "Главное меню"),
-                        BotCommand("admin", "Админ-панель"),
-                        BotCommand("stats", "Статистика"),
-                        BotCommand("pro", "Список PRO"),
-                        BotCommand("plans", "Тарифы"),
-                        BotCommand("sponsors", "Спонсоры (ОП)"),
-                        BotCommand("mods", "Модераторы"),
-                        BotCommand("promos", "Промокоды"),
-                        BotCommand("backup", "Бэкап БД"),
-                    ],
-                    scope=BotCommandScopeChat(adm),
-                )
-            except Exception:
-                pass
-    except Exception as e:
-        log_error(f"setup_bot_commands: {e}")
-
-
-def _auto_backup_loop():
-    while True:
-        time.sleep(AUTO_BACKUP_INTERVAL)
-        if ADMIN_IDS:
-            send_db_backup_to_chat(ADMIN_IDS[0], caption_prefix="🕒 Ежедневный автобэкап БД")
-
-
-def _pro_reminder_loop():
-    time.sleep(60)
-    while True:
-        try:
-            expiring = fetch_expiring_pro_users(PRO_REMINDER_WINDOW)
-            for uid, pro_tier, pro_until in expiring:
-                mark_pro_reminded(uid, pro_until)
-                left_s = format_time_left(pro_until)
-                kb = InlineKeyboardMarkup(row_width=1)
-                kb.add(InlineKeyboardButton("👑 Продлить PRO", callback_data="buy:tab:pro"))
-                safe_send_message(
-                    uid,
-                    "⏳ <b>Напоминание о подписке PRO</b>\n\n"
-                    f"Твоя PRO-подписка истекает через <b>{left_s}</b> (до {format_datetime_from_ts(pro_until)}).\n"
-                    "Продли доступ заранее, чтобы сохранить дневные лимиты, анализ профиля, план роста и приоритет в очереди 👇",
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-                time.sleep(0.08)
-        except Exception as e:
-            log_error(f"_pro_reminder_loop: {e}")
-        time.sleep(PRO_REMINDER_INTERVAL)
-
-
-def main():
-    print(f"[BOOT] DB_PATH = {DB_PATH}")
-    init_db()
-    ensure_user_columns()
-    load_active_models_from_db()
-    load_plans_from_db()
-    load_moderators_from_db()
-    load_sponsors_from_db()
-    load_op_reward_from_db()
-    is_mediapipe_available()
-
-    try:
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute("SELECT value FROM bot_settings WHERE key = 'prices_v2_migrated'")
-            if not c.fetchone():
-                c.execute("UPDATE plans SET stars = 50, rub = 100 WHERE plan_id = 'pack5'")
-                c.execute("UPDATE plans SET stars = 100, rub = 200 WHERE plan_id = 'pack15'")
-                c.execute("UPDATE plans SET stars = 170, rub = 300 WHERE plan_id = 'pro7'")
-                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('prices_v2_migrated', '1')")
-        load_plans_from_db()
-    except Exception as e:
-        log_error(f"prices_v2_migrated: {e}")
-
-    try:
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute("SELECT value FROM bot_settings WHERE key = 'prices_v3_migrated'")
-            if not c.fetchone():
-                v3_updates = [
-                    ("pack3", 45, 59, None),
-                    ("pack5", 75, 89, None),
-                    ("pack15", 160, 199, None),
-                    ("pack30", 280, 349, None),
-                    ("pro24h", 80, 99, None),
-                    ("pro7", 195, 249, None),
-                    ("pro14", 280, 349, 0),
-                    ("pro30", 390, 490, None),
-                    ("pro180", 790, 990, None),
-                    ("pro_life", 1990, 2490, None),
-                ]
-                for pid, st_val, rub_val, act_val in v3_updates:
-                    if act_val is None:
-                        c.execute(
-                            "UPDATE plans SET stars = ?, rub = ? WHERE plan_id = ?",
-                            (st_val, rub_val, pid),
-                        )
-                    else:
-                        c.execute(
-                            "UPDATE plans SET stars = ?, rub = ?, is_active = ? WHERE plan_id = ?",
-                            (st_val, rub_val, act_val, pid),
-                        )
-                    if c.rowcount == 0 and pid in DEFAULT_PLANS:
-                        p = DEFAULT_PLANS[pid]
-                        c.execute(
-                            """
-                            INSERT OR IGNORE INTO plans (
-                                plan_id, title, desc, stars, rub, plan_type,
-                                amount, daily_limit, sort_order, is_active
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                pid,
-                                p["title"],
-                                p["desc"],
-                                st_val,
-                                rub_val,
-                                p["type"],
-                                int(p["amount"]),
-                                int(p.get("daily_limit", 0)),
-                                int(p.get("sort_order", 100)),
-                                int(p.get("is_active", 1)) if act_val is None else act_val,
-                            ),
-                        )
-                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('prices_v3_migrated', '1')")
-                print("[Plans] Цены тарифов обновлены по миграции prices_v3_migrated.")
-        load_plans_from_db()
-    except Exception as e:
-        log_error(f"prices_v3_migrated: {e}")
-
-    try:
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute("SELECT value FROM bot_settings WHERE key = 'scale10_scores_reset_v1'")
-            if not c.fetchone():
-                c.execute("UPDATE users SET best_score = 0.0, last_score = 0.0, prev_score = 0.0")
-                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('scale10_scores_reset_v1', '1')")
-                print("[DB] Старые рекорды /8 сброшены для перехода на шкалу 1.0–10.0.")
-    except Exception as e:
-        log_error(f"scale10_scores_reset_v1: {e}")
-
-    get_font(16, bold=False)
-    get_font(16, bold=True)
-    try:
-        with db_conn() as conn:
-            c = conn.cursor()
-            c.execute("SELECT value FROM bot_settings WHERE key = 'cyrillic_font_fix_v1'")
-            if not c.fetchone():
-                c.execute("UPDATE photo_cache SET card_file_id = '', card_image = NULL, share_file_id = ''")
-                c.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('cyrillic_font_fix_v1', '1')")
-                print("[Fonts] Кэш старых карточек очищен для перерисовки с кириллицей.")
-    except Exception as e:
-        log_error(f"cyrillic_font_fix_v1: {e}")
-
-    setup_bot_commands()
-
-    for idx in range(SCAN_WORKERS):
-        threading.Thread(
-            target=_scan_worker_loop,
-            args=(idx + 1,),
-            name=f"scan-worker-{idx + 1}",
-            daemon=True,
-        ).start()
-
-    if crypto_client.is_enabled():
-        poller = CryptoInvoicePoller(
-            client=crypto_client,
-            fetch_active_fn=fetch_active_crypto_invoices_for_poller,
-            on_paid_fn=on_crypto_invoice_paid,
-            on_expired_fn=on_crypto_invoice_expired,
-            interval=25,
-            log_fn=log_error,
-        )
-        poller.start()
-        print("[CryptoBot] Автопроверка счетов запущена.")
-
-    threading.Thread(target=_pro_reminder_loop, name="pro-reminder", daemon=True).start()
-
-    if ADMIN_IDS:
-        threading.Thread(target=_auto_backup_loop, name="auto-backup", daemon=True).start()
-
-    uname = get_bot_username()
-    print(f"[BOOT] Adonis PSL Bot (@{uname}) успешно запущен! Тарифов: {len(PLANS)}, воркеров: {SCAN_WORKERS}.")
-
-    while True:
-        try:
-            bot.infinity_polling(timeout=45, long_polling_timeout=30, skip_pending=True)
-        except Exception as exc:
-            log_error(f"Polling exception: {exc}")
-            time.sleep(5)
-
-
-if __name__ == "__main__":
-    main()
+# ... existing code ...
