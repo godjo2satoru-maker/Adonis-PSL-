@@ -360,6 +360,12 @@ _mods_lock = threading.Lock()
 _moderators = set()
 _sponsors_lock = threading.Lock()
 _sponsors = []
+_op_reward_lock = threading.Lock()
+_op_reward = {
+    "type": "scans",
+    "value": CHANNEL_SUB_BONUS,
+    "wave": 1,
+}
 
 MAX_IMAGE_FILE_SIZE = 15 * 1024 * 1024
 MAX_DB_RESTORE_SIZE = 50 * 1024 * 1024
@@ -870,6 +876,7 @@ def init_db():
                 active_promo TEXT DEFAULT '',
                 ref_milestone_claimed INTEGER DEFAULT 0,
                 channel_bonus_claimed INTEGER DEFAULT 0,
+                op_reward_claimed_wave INTEGER DEFAULT 0,
                 op_confirmed_sig TEXT DEFAULT '',
                 gender TEXT DEFAULT 'm',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -1104,6 +1111,7 @@ def restore_db_from_file(src_path):
     load_plans_from_db()
     load_moderators_from_db()
     load_sponsors_from_db()
+    load_op_reward_from_db()
 
     with db_conn() as conn:
         c = conn.cursor()
@@ -1584,12 +1592,173 @@ def toggle_sponsor_active_db(identifier, is_active):
     return updated
 
 
+def pluralize_ru(n, form1, form2, form5):
+    num = abs(int(n)) % 100
+    rem = num % 10
+    if 11 <= num <= 19:
+        return form5
+    if rem == 1:
+        return form1
+    if 2 <= rem <= 4:
+        return form2
+    return form5
+
+
+def load_op_reward_from_db():
+    rtype = "scans"
+    rval = CHANNEL_SUB_BONUS
+    wave = 1
+    try:
+        with db_conn() as conn:
+            c = conn.cursor()
+            rows = dict(
+                c.execute(
+                    "SELECT key, value FROM bot_settings WHERE key IN ('op_reward_type', 'op_reward_value', 'op_reward_wave')"
+                ).fetchall()
+            )
+        if rows.get("op_reward_type") in ("scans", "pro_sec", "none"):
+            rtype = rows["op_reward_type"]
+        if str(rows.get("op_reward_value", "")).isdigit():
+            rval = int(rows["op_reward_value"])
+        if str(rows.get("op_reward_wave", "")).isdigit():
+            wave = max(1, int(rows["op_reward_wave"]))
+        if rtype == "scans" and rval <= 0:
+            rtype = "none"
+            rval = 0
+        elif rtype == "pro_sec" and rval < 60:
+            rtype = "none"
+            rval = 0
+    except Exception as e:
+        log_error(f"load_op_reward_from_db: {e}")
+
+    with _op_reward_lock:
+        _op_reward["type"] = rtype
+        _op_reward["value"] = rval
+        _op_reward["wave"] = wave
+    return dict(_op_reward)
+
+
+def get_op_reward_config():
+    with _op_reward_lock:
+        return dict(_op_reward)
+
+
+def set_op_reward_config(reward_type, value, bump_wave=False):
+    rtype = reward_type if reward_type in ("scans", "pro_sec", "none") else "none"
+    rval = max(0, int(value))
+    if rtype == "scans" and rval <= 0:
+        rtype, rval = "none", 0
+    elif rtype == "pro_sec" and rval < 60:
+        rtype, rval = "none", 0
+
+    with _op_reward_lock:
+        new_wave = int(_op_reward["wave"]) + (1 if bump_wave else 0)
+
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('op_reward_type', ?)",
+            (rtype,),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('op_reward_value', ?)",
+            (str(rval),),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('op_reward_wave', ?)",
+            (str(new_wave),),
+        )
+
+    with _op_reward_lock:
+        _op_reward["type"] = rtype
+        _op_reward["value"] = rval
+        _op_reward["wave"] = new_wave
+        return dict(_op_reward)
+
+
+def bump_op_reward_wave():
+    cfg = get_op_reward_config()
+    return set_op_reward_config(cfg["type"], cfg["value"], bump_wave=True)
+
+
+def parse_op_reward_token(tok, allow_plain_int=True):
+    s = (tok or "").strip().lower()
+    if not s:
+        return None, 0
+
+    if s in ("выкл", "off", "нет", "no", "none", "0", "+0", "безнаграды", "без_награды", "безбонуса", "без_бонуса"):
+        return "none", 0
+
+    if allow_plain_int and re.fullmatch(r"\d{1,3}", s):
+        val = int(s)
+        if val == 0:
+            return "none", 0
+        if 1 <= val <= 500:
+            return "scans", val
+        return None, 0
+
+    m_plus = re.fullmatch(r"\+(\d{1,3})", s)
+    if m_plus:
+        val = int(m_plus.group(1))
+        if val == 0:
+            return "none", 0
+        if 1 <= val <= 500:
+            return "scans", val
+        return None, 0
+
+    m_scans = re.fullmatch(r"\+?(\d{1,3})(?:скан(?:а|ов)?|рейт(?:а|ов)?|scans?|rates?|s)", s)
+    if m_scans:
+        val = int(m_scans.group(1))
+        if val == 0:
+            return "none", 0
+        if 1 <= val <= 500:
+            return "scans", val
+        return None, 0
+
+    m_pro = re.fullmatch(
+        r"\+?(?:(?:pro|про|прем)[:_\-]?)?(\d{1,4})(м|мин|m|min|ч|час|часа|часов|h|hr|д|дн|дня|дней|d|day|days|н|нед|w)",
+        s,
+    )
+    if m_pro:
+        val = int(m_pro.group(1))
+        unit = m_pro.group(2)
+        if val <= 0:
+            return None, 0
+        if unit in ("м", "мин", "m", "min"):
+            secs = val * 60
+        elif unit in ("ч", "час", "часа", "часов", "h", "hr"):
+            secs = val * 3600
+        elif unit in ("н", "нед", "w"):
+            secs = val * 7 * 86400
+        else:
+            secs = val * 86400
+        return "pro_sec", min(secs, 365 * 86400)
+
+    return None, 0
+
+
+def format_op_reward_label(cfg=None, short=False):
+    c = cfg if cfg is not None else get_op_reward_config()
+    rtype = c.get("type", "none")
+    rval = int(c.get("value", 0))
+    if rtype == "scans" and rval > 0:
+        if short:
+            word = pluralize_ru(rval, "бесплатный рейт", "бесплатных рейта", "бесплатных рейтов")
+            return f"+{rval} {word}"
+        word = pluralize_ru(rval, "бесплатный рейт", "бесплатных рейта", "бесплатных рейтов")
+        return f"+{rval} {word}"
+    if rtype == "pro_sec" and rval >= 60:
+        return f"PRO на {format_duration_human(rval)}"
+    return "отключена"
+
+
 def ensure_user_columns():
     with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA table_info(users)")
         existing = {row[1] for row in cursor.fetchall()}
         adding_ref_credited = "ref_credited" not in existing
+        adding_op_wave = "op_reward_claimed_wave" not in existing
 
         migrations = [
             ("username", "TEXT DEFAULT ''"),
@@ -1613,6 +1782,7 @@ def ensure_user_columns():
             ("active_promo", "TEXT DEFAULT ''"),
             ("ref_milestone_claimed", "INTEGER DEFAULT 0"),
             ("channel_bonus_claimed", "INTEGER DEFAULT 0"),
+            ("op_reward_claimed_wave", "INTEGER DEFAULT 0"),
             ("op_confirmed_sig", "TEXT DEFAULT ''"),
             ("gender", "TEXT DEFAULT 'm'"),
         ]
@@ -1623,6 +1793,11 @@ def ensure_user_columns():
         if adding_ref_credited:
             cursor.execute(
                 "UPDATE users SET ref_credited = 1 WHERE referred_by IS NOT NULL"
+            )
+
+        if adding_op_wave:
+            cursor.execute(
+                "UPDATE users SET op_reward_claimed_wave = 1 WHERE COALESCE(channel_bonus_claimed, 0) = 1"
             )
 
         cursor.execute(
@@ -1848,6 +2023,28 @@ def add_user_op_confirmed_ids(user_id, new_ids):
     if active_ids:
         cur = cur & active_ids
     set_user_op_confirmed_sig(user_id, ",".join(sorted(cur)))
+
+
+PRO_SOURCE_LABELS = {
+    "ref": "🤝 За друзей",
+    "promo": "🎁 Промокод",
+    "admin": "👑 Выдан админом",
+    "op_reward": "📢 За подписку (ОП)",
+    "pro24h": "💳 PRO на сутки",
+    "pro7": "💳 PRO на неделю",
+    "pro14": "💳 PRO 14 дней",
+    "pro30": "💳 PRO на 30 дней",
+    "pro180": "💳 PRO на 6 месяцев",
+    "pro_life": "💳 PRO Навсегда",
+}
+
+
+def format_pro_source(source, pro_tier=0):
+    src = (source or "").strip().lower()
+    if src in PRO_SOURCE_LABELS:
+        return PRO_SOURCE_LABELS[src]
+    if src:
+        plan = get_plan_any(src)
         if plan:
             return f"💳 {plan['title']}"
     if pro_tier == 2:
@@ -3164,14 +3361,40 @@ def activate_promocode_for_user(user_id, raw_code):
 
 
 def is_channel_bonus_claimed(user_id):
+    cfg = get_op_reward_config()
+    cur_wave = int(cfg.get("wave", 1))
     with db_conn() as conn:
         c = conn.cursor()
-        c.execute("SELECT COALESCE(channel_bonus_claimed, 0) FROM users WHERE user_id = ?", (user_id,))
+        c.execute(
+            "SELECT COALESCE(op_reward_claimed_wave, 0), COALESCE(channel_bonus_claimed, 0) FROM users WHERE user_id = ?",
+            (user_id,),
+        )
         row = c.fetchone()
-        return bool(row and row[0])
+        if not row:
+            return False
+        claimed_wave = int(row[0] or 0)
+        if claimed_wave == 0 and int(row[1] or 0) == 1:
+            claimed_wave = 1
+        return claimed_wave >= cur_wave
 
 
-def claim_channel_bonus(user_id):
+def is_op_reward_available_for_user(user_id):
+    if not is_channel_bonus_enabled():
+        return False
+    cfg = get_op_reward_config()
+    if cfg.get("type") == "none" or int(cfg.get("value", 0)) <= 0:
+        return False
+    return not is_channel_bonus_claimed(user_id)
+
+
+def claim_op_reward(user_id):
+    cfg = get_op_reward_config()
+    rtype = cfg.get("type", "none")
+    rval = int(cfg.get("value", 0))
+    cur_wave = int(cfg.get("wave", 1))
+    if rtype == "none" or rval <= 0:
+        return False, ""
+
     ensure_user(user_id)
     with db_conn() as conn:
         c = conn.cursor()
@@ -3179,12 +3402,41 @@ def claim_channel_bonus(user_id):
             """
             UPDATE users
             SET channel_bonus_claimed = 1,
-                free_limit = free_limit + ?
-            WHERE user_id = ? AND COALESCE(channel_bonus_claimed, 0) = 0
+                op_reward_claimed_wave = ?
+            WHERE user_id = ?
+              AND COALESCE(op_reward_claimed_wave, CASE WHEN COALESCE(channel_bonus_claimed, 0) = 1 THEN 1 ELSE 0 END) < ?
             """,
-            (CHANNEL_SUB_BONUS, user_id),
+            (cur_wave, user_id, cur_wave),
         )
-        return c.rowcount > 0
+        if c.rowcount == 0:
+            return False, ""
+
+        if rtype == "scans":
+            c.execute(
+                "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
+                (rval, user_id),
+            )
+            return True, format_op_reward_label(cfg)
+
+    if rtype == "pro_sec":
+        granted, new_until = grant_pro_seconds_to_user(
+            user_id, rval, source="op_reward", tier=1
+        )
+        if granted:
+            return True, f"PRO на {format_duration_human(rval)} (до {format_datetime_from_ts(new_until)})"
+        with db_conn() as conn:
+            conn.cursor().execute(
+                "UPDATE users SET free_limit = free_limit + 2 WHERE user_id = ?",
+                (user_id,),
+            )
+        return True, "+2 доп. рейта (у тебя уже PRO Навсегда)"
+
+    return False, ""
+
+
+def claim_channel_bonus(user_id):
+    ok, _ = claim_op_reward(user_id)
+    return ok
 _gemini_local = threading.local()
 _font_cache = {}
 _font_path_cache = {}
@@ -5165,6 +5417,33 @@ def split_long_html(text, limit=3900):
     chunks = []
     cur = ""
     for para in text.split("\n\n"):
+        cand = f"{cur}\n\n{para}" if cur else para
+        if len(cand) <= limit:
+            cur = cand
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            if len(para) <= limit:
+                cur = para
+            else:
+                for line in para.split("\n"):
+                    cand_l = f"{cur}\n{line}" if cur else line
+                    if len(cand_l) <= limit:
+                        cur = cand_l
+                    else:
+                        if cur:
+                            chunks.append(cur)
+                            cur = ""
+                        while len(line) > limit:
+                            chunks.append(line[:limit])
+                            line = line[limit:]
+                        cur = line
+    if cur:
+        chunks.append(cur)
+    return chunks or [text[:limit]]
+
+
 def check_user_required_subscriptions(user_id, bypass_staff=True):
     if bypass_staff and is_staff(user_id):
         return True, [], [], []
@@ -5209,12 +5488,7 @@ def check_user_required_subscriptions(user_id, bypass_staff=True):
                 unverified_all_ids.append(ch_id_str)
                 if ch_id_str not in confirmed_ids:
                     unverified_missing.append(ch)
-
-    all_missing = api_missing + unverified_missing
-    return len(all_missing) == 0, api_missing, unverified_missing, unverified_all_ids
-
-
-def build_op_gate_screen(missing_channels=None):
+def build_op_gate_screen(missing_channels=None, user_id=None):
     channels = missing_channels if missing_channels else get_required_bonus_channels()
     kb = InlineKeyboardMarkup(row_width=1)
     for ch in channels:
@@ -5228,9 +5502,14 @@ def build_op_gate_screen(missing_channels=None):
         ch_list = "\n".join(f"• <b>{html.escape(ch['title'])}</b>" for ch in channels)
         ch_part = f"Подпишись на каналы ({len(channels)} шт.):\n{ch_list}"
 
+    reward_line = ""
+    if user_id is not None and is_op_reward_available_for_user(user_id):
+        rew_lbl = format_op_reward_label()
+        reward_line = f"\n\n🎁 <b>Бонус за подписку на все каналы:</b> <b>{html.escape(rew_lbl)}</b>!"
+
     text = (
         "<b>🔒 Обязательная подписка для анализа</b>\n\n"
-        f"{ch_part}\n\n"
+        f"{ch_part}{reward_line}\n\n"
         "После подписки нажми <b>«✅ Я подписался — проверить»</b> и отправь фото заново.\n"
         "<i>Скан не списан.</i>"
     )
@@ -5243,7 +5522,7 @@ def ensure_op_subscribed(chat_id, user_id):
     )
     if ok:
         return True
-    t, kb = build_op_gate_screen(api_missing + unverified_missing)
+    t, kb = build_op_gate_screen(api_missing + unverified_missing, user_id=user_id)
     safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
     return False
 
@@ -5296,10 +5575,11 @@ def build_main_menu_kb(user_id):
         InlineKeyboardButton("🎁 Промокод", callback_data="menu:promo"),
         InlineKeyboardButton("📖 Шкала PSL", callback_data="menu:scale"),
     )
-    if is_channel_bonus_enabled() and not is_channel_bonus_claimed(user_id):
+    if is_op_reward_available_for_user(user_id):
+        rew_short = format_op_reward_label(short=True)
         kb.row(
             InlineKeyboardButton(
-                f"📢 +{CHANNEL_SUB_BONUS} бесплатный скан за подписку",
+                f"📢 {rew_short} за подписку"[:60],
                 callback_data="menu:channel_bonus",
             )
         )
@@ -5366,11 +5646,12 @@ def build_battle_prompt_screen(gender="m", has_first=False):
 
 def build_channel_bonus_screen():
     channels = get_required_bonus_channels()
+    rew_lbl = format_op_reward_label()
     kb = InlineKeyboardMarkup(row_width=1)
     for ch in channels:
         btn_lbl = f"📢 {ch['title']}" if len(channels) > 1 else f"📢 Подписаться: {ch['title']}"
         kb.add(InlineKeyboardButton(btn_lbl[:60], url=ch["url"]))
-    kb.add(InlineKeyboardButton("✅ Проверить подписку", callback_data="channel:check"))
+    kb.add(InlineKeyboardButton("✅ Проверить подписку и забрать", callback_data="channel:check"))
     kb.add(InlineKeyboardButton("⬅️ Назад", callback_data="menu:home"))
 
     if len(channels) == 1:
@@ -5380,9 +5661,9 @@ def build_channel_bonus_screen():
         step1 = f"1. Подпишись на все каналы ({len(channels)} шт.):\n{ch_list}"
 
     text = (
-        f"<b>📢 Бонус +{CHANNEL_SUB_BONUS} бесплатный скан</b>\n\n"
+        f"<b>📢 Бонус: {html.escape(rew_lbl)}</b>\n\n"
         f"{step1}\n\n"
-        "2. Нажми «✅ Проверить подписку» — скан зачислится мгновенно!"
+        "2. Нажми «✅ Проверить подписку и забрать» — награда зачислится мгновенно!"
     )
     return text, kb
 
@@ -5653,10 +5934,11 @@ def build_no_scans_kb(user_id):
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(InlineKeyboardButton("💎 Купить сканы / PRO", callback_data="menu:buy"))
     kb.add(InlineKeyboardButton("🤝 Получить PRO за друзей", callback_data="menu:ref"))
-    if is_channel_bonus_enabled() and not is_channel_bonus_claimed(user_id):
+    if is_op_reward_available_for_user(user_id):
+        rew_short = format_op_reward_label(short=True)
         kb.add(
             InlineKeyboardButton(
-                f"📢 +{CHANNEL_SUB_BONUS} скан за подписку",
+                f"📢 {rew_short} за подписку"[:60],
                 callback_data="menu:channel_bonus",
             )
         )
@@ -6562,7 +6844,7 @@ def build_stats_text():
     for tier, src in pro_rows:
         if src == "ref":
             src_counts["ref"] += 1
-        elif src == "promo":
+        elif src in ("promo", "op_reward"):
             src_counts["promo"] += 1
         elif src == "admin":
             src_counts["admin"] += 1
@@ -6653,7 +6935,7 @@ def build_pro_list_screen(flt="all"):
         if norm_f == "all":
             filtered.append(row)
         elif norm_f == "paid":
-            if src not in ("ref", "promo", "admin"):
+            if src not in ("ref", "promo", "admin", "op_reward"):
                 filtered.append(row)
         elif src == norm_f:
             filtered.append(row)
@@ -6722,6 +7004,7 @@ def build_users_page_screen(page=1):
         "pro_life": "[∞купл.]",
         "ref": "[друзья]",
         "promo": "[промо]",
+        "op_reward": "[ОП]",
         "admin": "[адм.]",
     }
     lines = [f"<b>👥 Пользователи (стр. {page}/{total_pages}, всего {total})</b>\n"]
@@ -6806,8 +7089,16 @@ def build_mods_admin_screen():
 
 def build_sponsors_admin_screen():
     sponsors = get_all_sponsors_db()
+    op_cfg = get_op_reward_config()
+    rew_lbl = format_op_reward_label(op_cfg)
+    wave_num = int(op_cfg.get("wave", 1))
+
     lines = ["<b>🤝 Спонсоры и обязательная подписка (ОП)</b>\n"]
-    lines.append("<i>Без подписки на основной канал и активных спонсоров пользователи не смогут делать сканы.</i>\n")
+    lines.append("<i>Без подписки на основной канал и активных спонсоров пользователи не смогут делать сканы.</i>")
+    lines.append(
+        f"🎁 <b>Награда за подписку на все каналы:</b> <b>{html.escape(rew_lbl)}</b> "
+        f"<i>(волна №{wave_num})</i>\n"
+    )
     if _is_main_channel_configured():
         lines.append(f"📌 Основной канал (.env): <code>{html.escape(CHANNEL_ID)}</code>")
         if CHANNEL_URL:
@@ -6832,20 +7123,31 @@ def build_sponsors_admin_screen():
             )
 
     lines.append(
-        "\n<b>Команды добавления (3 варианта):</b>\n"
+        "\n<b>Команды добавления (награду можно дописать в конце: +1, +2, 24ч):</b>\n"
         "1. <b>Канал + спецссылка</b> (проверка подписки + учёт прихода у спонсора):\n"
-        "   <code>. добавить спонсора @channel https://t.me/+ссылка Название</code>\n"
-        "   <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>\n"
+        "   <code>. добавить спонсора @channel https://t.me/+ссылка Название +1</code>\n"
+        "   <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>\n"
         "2. <b>Обычный публичный канал:</b>\n"
-        "   <code>. добавить спонсора @channel Название</code>\n"
+        "   <code>. добавить спонсора @channel Название +1</code>\n"
         "3. <b>Просто спецссылка</b> (без ID и прав админа):\n"
-        "   <code>. добавить спонсора https://t.me/+ссылка Название</code>\n\n"
-        "<b>Управление:</b>\n"
+        "   <code>. добавить спонсора https://t.me/+ссылка Название +1</code>\n\n"
+        "<b>Управление наградой и спонсорами:</b>\n"
+        "• <code>. награда оп 1</code> / <code>2</code> / <code>24ч</code> / <code>выкл</code> — задать награду за ОП\n"
+        "• <code>. новая волна оп</code> — разрешить старым юзерам снова забрать бонус за новых спонсоров\n"
         "• <code>. спонсор вкл 1</code> / <code>. спонсор выкл 1</code>\n"
         "• <code>. удалить спонсора 1</code> (или <code>@channel</code>)"
     )
 
     kb = InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        InlineKeyboardButton("🎁 +1 рейт", callback_data="staff:op_rew:scans:1"),
+        InlineKeyboardButton("🎁 +2 рейта", callback_data="staff:op_rew:scans:2"),
+    )
+    kb.row(
+        InlineKeyboardButton("👑 PRO 24ч", callback_data="staff:op_rew:pro_sec:86400"),
+        InlineKeyboardButton("⛔️ Без награды", callback_data="staff:op_rew:none:0"),
+    )
+    kb.row(InlineKeyboardButton("🔄 Новая волна бонусов", callback_data="staff:op_wave"))
     for sp in sponsors[:10]:
         sid = sp["id"]
         tog_lbl = f"⛔️ Выкл №{sid}" if sp["is_active"] else f"✅ Вкл №{sid}"
@@ -6902,9 +7204,11 @@ def build_staff_help_text(user_id):
     if is_adm:
         txt += (
             "\n<b>Только для владельца:</b>\n"
-            "• <code>. спонсоры</code> — список каналов ОП\n"
-            "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название</code>\n"
-            "• <code>. добавить спонсора https://t.me/+ссылка Название</code> — просто ссылка\n"
+            "• <code>. спонсоры</code> — список каналов ОП и настройка награды\n"
+            "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название [+1]</code>\n"
+            "• <code>. добавить спонсора https://t.me/+ссылка Название [+1]</code> — просто ссылка\n"
+            "• <code>. награда оп 1|2|24ч|выкл</code> — награда за подписку на все каналы\n"
+            "• <code>. новая волна оп</code> — открыть новую волну бонусов для старых юзеров\n"
             "• <code>. спонсор вкл|выкл №</code> / <code>. удалить спонсора №</code>\n"
             "• <code>. тарифы</code> — управление тарифами\n"
             "• <code>. добавить тариф id знач зв руб Название [лимит/д]</code>\n"
@@ -7162,16 +7466,77 @@ def handle_dot_staff_command(message):
         safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
         return True
 
+    if low == "награда оп" or low.startswith("награда оп "):
+        arg = body[10:].strip() if len(body) > 10 else ""
+        if not arg:
+            cfg = get_op_reward_config()
+            safe_send_message(
+                chat_id,
+                f"🎁 <b>Текущая награда за подписку на все каналы:</b> <b>{html.escape(format_op_reward_label(cfg))}</b> "
+                f"(волна №{cfg['wave']})\n\n"
+                "<b>Как изменить:</b>\n"
+                "• <code>. награда оп 1</code> — +1 бесплатный рейт\n"
+                "• <code>. награда оп 2</code> — +2 бесплатных рейта\n"
+                "• <code>. награда оп 24ч</code> — PRO на 24 часа\n"
+                "• <code>. награда оп выкл</code> — без награды\n"
+                "• <code>. новая волна оп</code> — разрешить старым юзерам забрать бонус повторно",
+                parse_mode="HTML",
+            )
+            return True
+
+        parts_rew = arg.split()
+        bump = False
+        tok = parts_rew[0]
+        if len(parts_rew) >= 2 and parts_rew[0].lower() in ("новая", "new", "волна"):
+            bump = True
+            tok = parts_rew[1]
+        elif len(parts_rew) >= 2 and parts_rew[1].lower() in ("новая", "new", "волна"):
+            bump = True
+
+        rtype, rval = parse_op_reward_token(tok, allow_plain_int=True)
+        if rtype is None:
+            safe_send_message(
+                chat_id,
+                "⚠️ Неверный формат награды. Примеры: <code>. награда оп 1</code>, <code>. награда оп 2</code>, "
+                "<code>. награда оп 24ч</code>, <code>. награда оп выкл</code>.",
+                parse_mode="HTML",
+            )
+            return True
+
+        new_cfg = set_op_reward_config(rtype, rval, bump_wave=bump)
+        wave_note = (
+            f"\n🔄 Запущена <b>волна №{new_cfg['wave']}</b> — забрать бонус смогут все юзеры!"
+            if bump
+            else f"\n<i>Волна №{new_cfg['wave']}. Чтобы старые юзеры тоже смогли забрать бонус за новых спонсоров, отправь</i> <code>. новая волна оп</code>."
+        )
+        safe_send_message(
+            chat_id,
+            f"✅ Награда за подписку на все каналы обновлена: <b>{html.escape(format_op_reward_label(new_cfg))}</b>!{wave_note}",
+            parse_mode="HTML",
+        )
+        return True
+
+    if low in ("новая волна оп", "обновить награду оп", "сбросить награду оп"):
+        new_cfg = bump_op_reward_wave()
+        safe_send_message(
+            chat_id,
+            f"🔄 <b>Запущена новая волна бонусов ОП (волна №{new_cfg['wave']})!</b>\n"
+            f"Текущая награда: <b>{html.escape(format_op_reward_label(new_cfg))}</b>.\n"
+            "Теперь даже те, кто забирал прошлый бонус, смогут получить награду после подписки на все актуальные каналы (1 раз на волну).",
+            parse_mode="HTML",
+        )
+        return True
+
     if low.startswith("добавить спонсора "):
         parts = body.split()
         if len(parts) < 3:
             safe_send_message(
                 chat_id,
-                "Формат:\n"
-                "• Канал + спецссылка: <code>. добавить спонсора @channel https://t.me/+ссылка Название</code>\n"
-                "• Приватный + спецссылка: <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>\n"
-                "• Публичный канал: <code>. добавить спонсора @channel Название</code>\n"
-                "• Просто ссылка: <code>. добавить спонсора https://t.me/+ссылка Название</code>",
+                "Формат (в конце можно сразу указать награду: <code>+1</code>, <code>+2</code>, <code>24ч</code>):\n"
+                "• Канал + спецссылка: <code>. добавить спонсора @channel https://t.me/+ссылка Название +1</code>\n"
+                "• Приватный + спецссылка: <code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>\n"
+                "• Публичный канал: <code>. добавить спонсора @channel Название +1</code>\n"
+                "• Просто ссылка: <code>. добавить спонсора https://t.me/+ссылка Название +1</code>",
                 parse_mode="HTML",
             )
             return True
@@ -7195,6 +7560,20 @@ def handle_dot_staff_command(message):
                 parse_mode="HTML",
             )
             return True
+
+        reward_note = ""
+        if tail:
+            cand_rtype, cand_rval = parse_op_reward_token(tail[-1], allow_plain_int=False)
+            if cand_rtype is not None:
+                tail = tail[:-1]
+                new_cfg = set_op_reward_config(cand_rtype, cand_rval, bump_wave=(cand_rtype != "none"))
+                if cand_rtype == "none":
+                    reward_note = "\n🎁 Награда за ОП: <b>отключена</b>."
+                else:
+                    reward_note = (
+                        f"\n🎁 Награда за подписку на все каналы: <b>{html.escape(format_op_reward_label(new_cfg))}</b> "
+                        f"(открыта <b>волна №{new_cfg['wave']}</b>)."
+                    )
 
         title_arg = " ".join(tail).strip()
 
@@ -7225,7 +7604,7 @@ def handle_dot_staff_command(message):
                     chat_id,
                     f"✅ Спонсор <b>№{sid}</b> добавлен!\n"
                     f"Канал: <b>{html.escape(title_arg or norm_cid)}</b> (<code>{html.escape(norm_cid)}</code>)\n"
-                    f"Ссылка: <code>{html.escape(shown_url)}</code>{mode_note}{warn}",
+                    f"Ссылка: <code>{html.escape(shown_url)}</code>{reward_note}{mode_note}{warn}",
                     parse_mode="HTML",
                 )
             except Exception as err:
@@ -7238,10 +7617,10 @@ def handle_dot_staff_command(message):
                 chat_id,
                 f"✅ Спонсор <b>№{sid}</b> добавлен (по спецссылке)!\n"
                 f"Название: <b>{html.escape(title_arg or 'Канал спонсора')}</b>\n"
-                f"Ссылка: <code>{html.escape(url_arg)}</code>\n\n"
+                f"Ссылка: <code>{html.escape(url_arg)}</code>{reward_note}\n\n"
                 "ℹ️ <i>Без ID канала бот не сможет проверить подписку через API, но покажет кнопку всем юзерам до подтверждения. "
                 "Если нужна строгая проверка подписки + учёт по спецссылке, добавляй в формате:</i>\n"
-                "<code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название</code>",
+                "<code>. добавить спонсора -1001234567890 https://t.me/+ссылка Название +1</code>",
                 parse_mode="HTML",
             )
         except Exception as err:
@@ -7950,7 +8329,7 @@ def handle_callbacks(call):
                 f"Подпишись на: {m_str} и нажми «Проверить» ещё раз!",
                 show_alert=True,
             )
-            t, kb = build_op_gate_screen(shown_missing)
+            t, kb = build_op_gate_screen(shown_missing, user_id=uid)
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
@@ -7958,9 +8337,10 @@ def handle_callbacks(call):
             add_user_op_confirmed_ids(uid, unverified_all_ids)
 
         bonus_note = ""
-        if is_channel_bonus_enabled() and not is_channel_bonus_claimed(uid):
-            if claim_channel_bonus(uid):
-                bonus_note = f"\n🎁 Дополнительно начислен бонус: <b>+{CHANNEL_SUB_BONUS} бесплатный скан</b>!"
+        if is_op_reward_available_for_user(uid):
+            granted_ok, rew_txt = claim_op_reward(uid)
+            if granted_ok and rew_txt:
+                bonus_note = f"\n🎁 Начислен бонус за подписку: <b>{html.escape(rew_txt)}</b>!"
 
         safe_answer_cb(call.id, "Подписка подтверждена!", show_alert=True)
         send_or_edit_screen(
@@ -8141,8 +8521,8 @@ def handle_callbacks(call):
         safe_answer_cb(call.id)
         if not is_channel_bonus_enabled():
             return
-        if is_channel_bonus_claimed(uid):
-            safe_send_message(chat_id, "✅ Ты уже получил бонус за подписку.")
+        if not is_op_reward_available_for_user(uid):
+            safe_send_message(chat_id, "✅ Ты уже получил текущий бонус за подписку.")
             return
         t, kb = build_channel_bonus_screen()
         send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
@@ -8153,8 +8533,8 @@ def handle_callbacks(call):
         if not channels:
             safe_answer_cb(call.id)
             return
-        if is_channel_bonus_claimed(uid):
-            safe_answer_cb(call.id, "Бонус уже получен!", show_alert=True)
+        if not is_op_reward_available_for_user(uid):
+            safe_answer_cb(call.id, "Текущий бонус уже получен!", show_alert=True)
             return
 
         _, api_missing, _, unverified_all_ids = check_user_required_subscriptions(
@@ -8172,8 +8552,9 @@ def handle_callbacks(call):
         if unverified_all_ids:
             add_user_op_confirmed_ids(uid, unverified_all_ids)
 
-        if claim_channel_bonus(uid):
-            safe_answer_cb(call.id, f"+{CHANNEL_SUB_BONUS} скан начислен!", show_alert=True)
+        granted_ok, rew_txt = claim_op_reward(uid)
+        if granted_ok and rew_txt:
+            safe_answer_cb(call.id, f"Начислено: {rew_txt}!", show_alert=True)
             send_main_menu(chat_id, uid, source_message=src_msg)
         else:
             safe_answer_cb(call.id, "Бонус уже был получен.", show_alert=True)
@@ -8452,9 +8833,21 @@ def handle_callbacks(call):
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
-        if data == "staff:promos":
+        if data.startswith("staff:op_rew:"):
+            parts = data.split(":")
+            if len(parts) == 4 and parts[3].isdigit():
+                new_cfg = set_op_reward_config(parts[2], int(parts[3]), bump_wave=False)
+                safe_answer_cb(call.id, f"Награда: {format_op_reward_label(new_cfg)}")
+                t, kb = build_sponsors_admin_screen()
+                send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+                return
             safe_answer_cb(call.id)
-            t, kb = build_promos_admin_screen()
+            return
+
+        if data == "staff:op_wave":
+            new_cfg = bump_op_reward_wave()
+            safe_answer_cb(call.id, f"Открыта волна №{new_cfg['wave']}!", show_alert=True)
+            t, kb = build_sponsors_admin_screen()
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
@@ -8844,6 +9237,7 @@ def main():
     load_plans_from_db()
     load_moderators_from_db()
     load_sponsors_from_db()
+    load_op_reward_from_db()
     is_mediapipe_available()
 
     try:
