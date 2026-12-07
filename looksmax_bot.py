@@ -481,10 +481,12 @@ def normalize_tg_url(raw_url):
     if not u:
         return ""
     low = u.lower()
-    if low.startswith("t.me/"):
+    if low.startswith(("www.t.me/", "www.telegram.me/")):
+        return "https://" + u[4:]
+    if low.startswith(("t.me/", "telegram.me/")):
         return "https://" + u
-    if low.startswith("telegram.me/"):
-        return "https://" + u
+    if u.startswith("@") and len(u) > 1:
+        return "https://t.me/" + u.lstrip("@")
     return u
 
 
@@ -1827,25 +1829,25 @@ def set_user_op_confirmed_sig(user_id, sig):
         )
 
 
-PRO_SOURCE_LABELS = {
-    "pro24h": "💳 куплен (сутки)",
-    "pro7": "💳 куплен (неделя)",
-    "pro14": "💳 куплен (14 дней)",
-    "pro30": "💳 куплен (месяц)",
-    "pro180": "💳 куплен (6 мес.)",
-    "pro_life": "💎 куплен (навсегда)",
-    "ref": "🤝 за друзей",
-    "promo": "🎁 по промокоду",
-    "admin": "👑 выдан админом",
-}
+def get_user_op_confirmed_ids(user_id):
+    raw = get_user_op_confirmed_sig(user_id)
+    if not raw:
+        return set()
+    return {tok.strip() for tok in raw.split(",") if tok.strip()}
 
 
-def format_pro_source(source, pro_tier=0):
-    key = (source or "").strip().lower()
-    if key in PRO_SOURCE_LABELS:
-        return PRO_SOURCE_LABELS[key]
-    if key:
-        plan = get_plan_any(key)
+def add_user_op_confirmed_ids(user_id, new_ids):
+    if not new_ids:
+        return
+    cur = get_user_op_confirmed_ids(user_id)
+    for item in new_ids:
+        s = str(item).strip()
+        if s:
+            cur.add(s)
+    active_ids = {str(ch["id"]) for ch in get_required_bonus_channels()}
+    if active_ids:
+        cur = cur & active_ids
+    set_user_op_confirmed_sig(user_id, ",".join(sorted(cur)))
         if plan:
             return f"💳 {plan['title']}"
     if pro_tier == 2:
@@ -5163,53 +5165,53 @@ def split_long_html(text, limit=3900):
     chunks = []
     cur = ""
     for para in text.split("\n\n"):
-        cand = f"{cur}\n\n{para}".strip() if cur else para
-        if len(cand) <= limit:
-            cur = cand
-        else:
-            if cur:
-                chunks.append(cur)
-            if len(para) <= limit:
-                cur = para
-            else:
-                for i in range(0, len(para), limit):
-                    chunks.append(para[i : i + limit])
-                cur = ""
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def check_user_required_subscriptions(user_id, bypass_staff=True, require_link_confirm=True):
+def check_user_required_subscriptions(user_id, bypass_staff=True):
     if bypass_staff and is_staff(user_id):
-        return True, [], []
+        return True, [], [], []
     channels = get_required_bonus_channels()
     if not channels:
-        return True, [], []
+        return True, [], [], []
 
-    link_sig = get_link_sponsors_signature()
-    link_confirmed = (not link_sig) or (get_user_op_confirmed_sig(user_id) == link_sig)
+    confirmed_ids = get_user_op_confirmed_ids(user_id)
+    api_missing = []
+    unverified_missing = []
+    unverified_all_ids = []
 
-    missing = []
-    failed = []
+    not_member_errors = (
+        "user not found",
+        "user_not_participant",
+        "participant_id_invalid",
+        "user_id_invalid",
+    )
+
     for ch in channels:
+        ch_id_str = str(ch["id"])
         if ch.get("link_only"):
-            if require_link_confirm and not link_confirmed:
-                missing.append(ch)
+            unverified_all_ids.append(ch_id_str)
+            if ch_id_str not in confirmed_ids:
+                unverified_missing.append(ch)
             continue
+
         try:
             member = bot.get_chat_member(ch["api_chat_id"], user_id)
-            if member.status not in ("member", "administrator", "creator"):
-                missing.append(ch)
+            st = getattr(member, "status", "")
+            is_sub = st in ("member", "administrator", "creator") or (
+                st == "restricted" and bool(getattr(member, "is_member", False))
+            )
+            if not is_sub:
+                api_missing.append(ch)
         except Exception as e:
             err_low = str(e).lower()
-            if "user not found" in err_low:
-                missing.append(ch)
+            if any(tok in err_low for tok in not_member_errors):
+                api_missing.append(ch)
             else:
                 log_error(f"check_sub({user_id}, {ch['chat_id']}): {e}")
-                failed.append(ch)
+                unverified_all_ids.append(ch_id_str)
+                if ch_id_str not in confirmed_ids:
+                    unverified_missing.append(ch)
 
-    return len(missing) == 0, missing, failed
+    all_missing = api_missing + unverified_missing
+    return len(all_missing) == 0, api_missing, unverified_missing, unverified_all_ids
 
 
 def build_op_gate_screen(missing_channels=None):
@@ -5236,12 +5238,12 @@ def build_op_gate_screen(missing_channels=None):
 
 
 def ensure_op_subscribed(chat_id, user_id):
-    ok, missing, _ = check_user_required_subscriptions(
-        user_id, bypass_staff=True, require_link_confirm=True
+    ok, api_missing, unverified_missing, _ = check_user_required_subscriptions(
+        user_id, bypass_staff=True
     )
     if ok:
         return True
-    t, kb = build_op_gate_screen(missing)
+    t, kb = build_op_gate_screen(api_missing + unverified_missing)
     safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
     return False
 
@@ -7937,23 +7939,23 @@ def handle_callbacks(call):
         return
 
     if data == "op:check":
-        ok, missing, _ = check_user_required_subscriptions(
-            uid, bypass_staff=False, require_link_confirm=False
+        _, api_missing, unverified_missing, unverified_all_ids = check_user_required_subscriptions(
+            uid, bypass_staff=False
         )
-        if not ok:
-            m_str = ", ".join(ch["title"] for ch in missing)[:130]
+        if api_missing:
+            shown_missing = api_missing + unverified_missing
+            m_str = ", ".join(ch["title"] for ch in api_missing)[:130]
             safe_answer_cb(
                 call.id,
                 f"Подпишись на: {m_str} и нажми «Проверить» ещё раз!",
                 show_alert=True,
             )
-            t, kb = build_op_gate_screen(missing)
+            t, kb = build_op_gate_screen(shown_missing)
             send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
             return
 
-        link_sig = get_link_sponsors_signature()
-        if link_sig:
-            set_user_op_confirmed_sig(uid, link_sig)
+        if unverified_all_ids:
+            add_user_op_confirmed_ids(uid, unverified_all_ids)
 
         bonus_note = ""
         if is_channel_bonus_enabled() and not is_channel_bonus_claimed(uid):
@@ -8155,11 +8157,11 @@ def handle_callbacks(call):
             safe_answer_cb(call.id, "Бонус уже получен!", show_alert=True)
             return
 
-        ok, missing, failed = check_user_required_subscriptions(
-            uid, bypass_staff=False, require_link_confirm=False
+        _, api_missing, _, unverified_all_ids = check_user_required_subscriptions(
+            uid, bypass_staff=False
         )
-        if not ok:
-            m_str = ", ".join(ch["title"] for ch in missing)[:130]
+        if api_missing:
+            m_str = ", ".join(ch["title"] for ch in api_missing)[:130]
             safe_answer_cb(
                 call.id,
                 f"Подпишись на: {m_str} и нажми ещё раз!",
@@ -8167,18 +8169,8 @@ def handle_callbacks(call):
             )
             return
 
-        if failed:
-            f_str = ", ".join(ch["title"] for ch in failed)[:110]
-            safe_answer_cb(
-                call.id,
-                f"Не удалось проверить подписку ({f_str}). Попробуй через пару секунд.",
-                show_alert=True,
-            )
-            return
-
-        link_sig = get_link_sponsors_signature()
-        if link_sig:
-            set_user_op_confirmed_sig(uid, link_sig)
+        if unverified_all_ids:
+            add_user_op_confirmed_ids(uid, unverified_all_ids)
 
         if claim_channel_bonus(uid):
             safe_answer_cb(call.id, f"+{CHANNEL_SUB_BONUS} скан начислен!", show_alert=True)
