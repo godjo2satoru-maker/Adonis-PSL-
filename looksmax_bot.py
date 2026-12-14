@@ -2273,13 +2273,20 @@ def get_pending_referrals_count(user_id):
 
 
 def resolve_target_user(identifier):
-    raw = (identifier or "").strip()
+    raw = (identifier or "").strip().strip(",.;:")
     if not raw:
         return None
     if raw.isdigit():
         return int(raw)
 
+    low = raw.lower()
+    if low.startswith(("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/")):
+        slug = re.split(r"(?:t|telegram)\.me/", raw, maxsplit=1, flags=re.IGNORECASE)[1]
+        raw = slug.split("?", 1)[0].strip("/").split("/", 1)[0]
+
     uname = raw.lstrip("@").lower()
+    if not uname:
+        return None
     with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -2556,6 +2563,110 @@ def apply_plan_to_user(user_id, plan_id):
                 "UPDATE users SET free_limit = free_limit + ? WHERE user_id = ?",
                 (max(1, int(plan["amount"])), user_id),
             )
+
+
+def revoke_scans_from_user(user_id, amount=None):
+    """Списывает указанное число сканов (или все, если amount=None), не уводя баланс в минус."""
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(free_limit, 0) FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+        if not row:
+            return 0, 0
+        cur_lim = max(0, int(row[0]))
+        if amount is None:
+            removed = cur_lim
+            new_lim = 0
+        else:
+            take = max(0, int(amount))
+            removed = min(cur_lim, take)
+            new_lim = max(0, cur_lim - take)
+        c.execute("UPDATE users SET free_limit = ? WHERE user_id = ?", (new_lim, user_id))
+    return removed, new_lim
+
+
+def revoke_pro_from_user(user_id, duration_sec=None):
+    """Снимает PRO полностью (duration_sec=None) или сокращает срок срочного PRO на duration_sec."""
+    now = int(time.time())
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT COALESCE(pro_tier, 0), COALESCE(pro_until, 0) FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        row = c.fetchone()
+        if not row:
+            return "none", 0
+        cur_tier = int(row[0] or 0)
+        cur_until = int(row[1] or 0)
+        is_active = cur_tier == 2 or (cur_tier in (1, 3) and (cur_until == 0 or cur_until > now))
+        if not is_active:
+            c.execute(
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            return "none", 0
+
+        if duration_sec is None or cur_tier == 2 or cur_until == 0:
+            c.execute(
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            return "removed", 0
+
+        sec = max(60, int(duration_sec))
+        new_until = cur_until - sec
+        if new_until <= now + 30:
+            c.execute(
+                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
+                (user_id,),
+            )
+            return "removed", 0
+
+        c.execute(
+            "UPDATE users SET pro_until = ?, pro_reminded_until = 0 WHERE user_id = ?",
+            (new_until, user_id),
+        )
+        return "reduced", new_until
+
+
+def revoke_plan_from_user(user_id, plan_id):
+    """Откатывает эффект тарифа (пакета сканов или PRO-подписки) у пользователя."""
+    plan = get_plan_any(plan_id)
+    if not plan:
+        return False, "Тариф не найден."
+    ptype = plan["type"]
+    if ptype == "pack":
+        amt = max(1, int(plan["amount"]))
+        removed, new_lim = revoke_scans_from_user(user_id, amt)
+        return True, f"списано {removed} сканов (остаток: {new_lim})"
+    if ptype == "pro_life":
+        st, _ = revoke_pro_from_user(user_id, duration_sec=None)
+        return True, ("PRO Навсегда снят" if st != "none" else "активного PRO не было")
+    dur_sec = (
+        max(1, int(plan["amount"])) * 3600
+        if ptype == "pro_hours"
+        else max(1, int(plan["amount"])) * 86400
+    )
+    st, new_until = revoke_pro_from_user(user_id, duration_sec=dur_sec)
+    if st == "reduced":
+        return True, f"срок PRO сокращён на {format_duration_human(dur_sec)} (до {format_datetime_from_ts(new_until)})"
+    if st == "removed":
+        return True, "PRO полностью снят"
+    return True, "активного PRO не было"
+
+
+def revoke_all_from_user(user_id):
+    """Полностью забирает у пользователя сканы, PRO и активный скидочный промокод."""
+    removed_scans, _ = revoke_scans_from_user(user_id, amount=None)
+    pro_st, _ = revoke_pro_from_user(user_id, duration_sec=None)
+    with db_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT COALESCE(active_promo, '') FROM users WHERE user_id = ?", (user_id,))
+        row = c.fetchone()
+        old_promo = (row[0] or "").strip() if row else ""
+        c.execute("UPDATE users SET active_promo = '' WHERE user_id = ?", (user_id,))
+    return removed_scans, (pro_st != "none"), old_promo
 
 
 def fetch_expiring_pro_users(window_sec=PRO_REMINDER_WINDOW):
@@ -3061,8 +3172,33 @@ def parse_promo_reward_token(tok):
 
 def parse_promo_duration_token(tok):
     s = (tok or "").strip().lower()
+    if not s:
+        return None
+
+    word_map = {
+        "минута": 60,
+        "минуту": 60,
+        "час": 3600,
+        "сутки": 86400,
+        "суток": 86400,
+        "день": 86400,
+        "неделя": 7 * 86400,
+        "неделю": 7 * 86400,
+        "месяц": 30 * 86400,
+        "полгода": 180 * 86400,
+        "год": 365 * 86400,
+        "pro24h": 86400,
+        "pro24ч": 86400,
+        "pro7": 7 * 86400,
+        "pro14": 14 * 86400,
+        "pro30": 30 * 86400,
+        "pro180": 180 * 86400,
+    }
+    if s in word_map:
+        return word_map[s]
+
     m = re.fullmatch(
-        r"(\d{1,5})(м|мин|m|min|ч|час|часа|часов|h|hr|д|дн|дня|дней|d|day|days|н|нед|w|week|мес|mo|month)",
+        r"(?:(?:pro|про|прем)[:_\-]?)?(\d{1,5})(м|мин|минута|минуты|минут|m|min|mins|ч|час|часа|часов|h|hr|hrs|д|дн|день|дня|дней|сут|сутки|суток|d|day|days|н|нед|неделя|недели|недель|неделю|w|week|weeks|мес|месяц|месяца|месяцев|mo|mon|month|months|г|год|года|лет|y|yr|year|years)",
         s,
     )
     if not m:
@@ -3071,17 +3207,48 @@ def parse_promo_duration_token(tok):
     unit = m.group(2)
     if val <= 0:
         return None
-    if unit in ("м", "мин", "m", "min"):
+    if unit in ("м", "мин", "минута", "минуты", "минут", "m", "min", "mins"):
         secs = val * 60
-    elif unit in ("ч", "час", "часа", "часов", "h", "hr"):
+    elif unit in ("ч", "час", "часа", "часов", "h", "hr", "hrs"):
         secs = val * 3600
-    elif unit in ("н", "нед", "w", "week"):
+    elif unit in ("н", "нед", "неделя", "недели", "недель", "неделю", "w", "week", "weeks"):
         secs = val * 7 * 86400
-    elif unit in ("мес", "mo", "month"):
+    elif unit in ("мес", "месяц", "месяца", "месяцев", "mo", "mon", "month", "months"):
         secs = val * 30 * 86400
+    elif unit in ("г", "год", "года", "лет", "y", "yr", "year", "years"):
+        secs = val * 365 * 86400
     else:
         secs = val * 86400
     return min(secs, 3650 * 86400)
+
+
+def parse_duration_from_tokens(tokens):
+    """Распознаёт срок из набора слов (например: ['на', 'сутки'], ['24', 'часа'], ['1', 'день'], ['навсегда'])."""
+    cleaned = [t.strip().lower() for t in (tokens or []) if t and t.strip()]
+    cleaned = [t for t in cleaned if t not in ("на", "за", "срок", "сроком", "длительностью")]
+    if not cleaned:
+        return None, False
+
+    if any(t in ("навсегда", "life", "forever", "∞", "pro_life", "prolife") for t in cleaned):
+        return 0, True
+
+    if len(cleaned) >= 2 and cleaned[0].isdigit():
+        sec = parse_promo_duration_token(f"{cleaned[0]}{cleaned[1]}")
+        if sec:
+            return sec, False
+
+    sec = parse_promo_duration_token("".join(cleaned))
+    if sec:
+        return sec, False
+
+    for tok in cleaned:
+        sec = parse_promo_duration_token(tok)
+        if sec:
+            return sec, False
+        if tok.isdigit() and 1 <= int(tok) <= 3650:
+            return int(tok) * 86400, False
+
+    return None, False
 
 
 def format_promo_reward(promo_type, value, extra_data=""):
@@ -3391,6 +3558,70 @@ def activate_promocode_for_user(user_id, raw_code):
         )
 
     return False, "", "⚠️ Не удалось активировать промокод."
+
+
+def revoke_promocode_from_user(user_id, raw_code=None):
+    """Отзывает активный скидочный промокод или конкретный применённый промокод с откатом его награды."""
+    code = (raw_code or "").strip().upper()
+    with db_conn() as conn:
+        c = conn.cursor()
+        if not code:
+            c.execute("SELECT COALESCE(active_promo, '') FROM users WHERE user_id = ?", (user_id,))
+            row = c.fetchone()
+            cur_active = (row[0] or "").strip().upper() if row else ""
+            if not cur_active:
+                return False, "У пользователя нет активного скидочного промокода. Чтобы отозвать конкретный промокод, укажи его код."
+            c.execute("UPDATE users SET active_promo = '' WHERE user_id = ?", (user_id,))
+            return True, f"Скидочный промокод <code>{html.escape(cur_active)}</code> снят с пользователя."
+
+        c.execute(
+            "SELECT promo_type, value, COALESCE(extra_data, '') FROM promocodes WHERE code = ?",
+            (code,),
+        )
+        prow = c.fetchone()
+        c.execute("SELECT COALESCE(active_promo, '') FROM users WHERE user_id = ?", (user_id,))
+        urow = c.fetchone()
+        was_active = bool(urow and (urow[0] or "").strip().upper() == code)
+        if was_active:
+            c.execute("UPDATE users SET active_promo = '' WHERE user_id = ?", (user_id,))
+
+        c.execute("DELETE FROM promo_uses WHERE code = ? AND user_id = ?", (code, user_id))
+        was_used = c.rowcount > 0
+        if was_used:
+            c.execute(
+                "UPDATE promocodes SET used_count = MAX(0, COALESCE(used_count, 0) - 1) WHERE code = ?",
+                (code,),
+            )
+
+    if not was_active and not was_used:
+        return False, f"Пользователь не активировал промокод <code>{html.escape(code)}</code>."
+
+    effects = []
+    if was_active:
+        effects.append("активная скидка снята")
+    if was_used:
+        effects.append("активация сброшена")
+        if prow:
+            ptype, val, extra_data = prow
+            if ptype == "scans":
+                rem, new_lim = revoke_scans_from_user(user_id, int(val))
+                effects.append(f"списано {rem} сканов (остаток: {new_lim})")
+            elif ptype == "pro_life":
+                st, _ = revoke_pro_from_user(user_id, duration_sec=None)
+                if st != "none":
+                    effects.append("PRO Навсегда снят")
+            elif ptype in ("pro_days", "pro_sec"):
+                dur_sec = int(val) if ptype == "pro_sec" else int(val) * 86400
+                st, new_until = revoke_pro_from_user(user_id, duration_sec=dur_sec)
+                if st == "reduced":
+                    effects.append(f"PRO сокращён на {format_duration_human(dur_sec)} (до {format_datetime_from_ts(new_until)})")
+                elif st == "removed":
+                    effects.append("PRO снят")
+            elif ptype == "plan" and extra_data:
+                _, desc = revoke_plan_from_user(user_id, extra_data)
+                effects.append(desc)
+
+    return True, f"Промокод <code>{html.escape(code)}</code> отозван ({'; '.join(effects)})."
 
 
 def is_channel_bonus_claimed(user_id):
@@ -7118,11 +7349,11 @@ def build_mods_admin_screen():
     lines.append(
         "\n<b>Права модератора:</b>\n"
         "• Статистика, список PRO, инфо о юзерах, список юзеров\n"
-        "• Бан / разбан обычных юзеров, выдача сканов и срочного PRO (до 30 дн.)\n"
+        "• Бан / разбан обычных юзеров, выдача и списание сканов (до 100) и срочного PRO (до 30 дн.)\n"
         "• <i>Нет доступа к тарифам, спонсорам, промокодам, моделям, рассылкам, бэкапам и владельцу.</i>\n\n"
         "<b>Команды:</b>\n"
         "• <code>. добавить модератора @user</code> (или ID)\n"
-        "• <code>. снять модератора @user</code> (или ID)"
+        "• <code>. снять модератора @user</code> (или <code>. забрать модератора @user</code>)"
     )
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(InlineKeyboardButton("⬅️ В админ-панель", callback_data="staff:home"))
@@ -7493,6 +7724,7 @@ def build_promos_admin_screen():
         "<code>3д</code>, <code>1нед</code>, <code>2мес</code>, <code>навсегда</code>, <code>тариф:pro7</code>\n"
         "  <i>Пример:</i> <code>. создать промокод 12ч NIGHTPRO 50 2д</code>\n"
         "• <code>. выдать промокод @user КОД</code> — применить юзеру\n"
+        "• <code>. забрать промокод @user [КОД]</code> — отозвать у юзера\n"
         "• <code>. удалить промокод КОД</code> — отключить"
     )
     kb = InlineKeyboardMarkup(row_width=1)
@@ -7510,13 +7742,17 @@ def build_staff_help_text(user_id):
         "• <code>. инфо @user</code> — полная карточка пользователя\n"
         "• <code>. юзеры [страница]</code> — список пользователей\n"
         "• <code>. выдать @user 5</code> — выдать 5 сканов\n"
-        "• <code>. выдать про @user 7д</code> (или <code>12ч</code>, <code>30м</code>, для админа: <code>навсегда</code>)\n"
-        "• <code>. снять про @user</code> — снять PRO\n"
+        "• <code>. забрать @user 5</code> / <code>. забрать сканы @user все</code> — забрать сканы\n"
+        "• <code>. выдать про @user сутки</code> (<code>24ч</code>, <code>7д</code>, <code>на сутки</code>, для админа: <code>навсегда</code>)\n"
+        "• <code>. забрать про @user [срок]</code> / <code>. снять про @user</code> — снять PRO или сократить срок\n"
         "• <code>. бан @user</code> / <code>. разбан @user</code>\n"
     )
     if is_adm:
         txt += (
             "\n<b>Только для владельца:</b>\n"
+            "• <code>. выдать тариф @user pro24h</code> / <code>. забрать тариф @user pro24h</code>\n"
+            "• <code>. выдать промокод @user КОД</code> / <code>. забрать промокод @user [КОД]</code>\n"
+            "• <code>. забрать всё @user</code> — забрать все сканы, PRO и скидку разом\n"
             "• <code>. спонсоры</code> — список каналов ОП и кнопка добавления\n"
             "• <code>. добавить спонсора @channel [https://t.me/+ссылка] Название [+1]</code>\n"
             "• <code>. добавить спонсора https://t.me/+ссылка Название [+1]</code> — просто ссылка\n"
@@ -7527,7 +7763,7 @@ def build_staff_help_text(user_id):
             "• <code>. цена id зв руб</code> / <code>. тариф вкл|выкл id</code> / <code>. удалить тариф id</code>\n"
             "• <code>. модераторы</code> / <code>. добавить модератора @user</code> / <code>. снять модератора @user</code>\n"
             "• <code>. промокоды</code> / <code>. создать промокод награда КОД [лимит] [срок]</code>\n"
-            "• <code>. выдать промокод @user КОД</code> / <code>. удалить промокод КОД</code>\n"
+            "• <code>. удалить промокод КОД</code> — отключить промокод\n"
             "• <code>. очистить кэш</code> — сброс кэша фото\n"
             "• <code>. модель</code> — смена моделей Gemini\n"
             "• <code>. рассылка</code> — массовая рассылка\n"
@@ -7563,9 +7799,132 @@ def send_db_backup_to_chat(chat_id, caption_prefix="💾 Резервная ко
                 pass
 
 
+_NON_USER_CMD_TOKENS = {
+    "на",
+    "за",
+    "у",
+    "от",
+    "с",
+    "срок",
+    "сроком",
+    "минута",
+    "минуту",
+    "минут",
+    "час",
+    "часа",
+    "часов",
+    "сутки",
+    "суток",
+    "день",
+    "дня",
+    "дней",
+    "неделя",
+    "неделю",
+    "недели",
+    "недель",
+    "месяц",
+    "месяца",
+    "месяцев",
+    "полгода",
+    "год",
+    "года",
+    "лет",
+    "навсегда",
+    "life",
+    "forever",
+    "pro_life",
+    "prolife",
+    "все",
+    "всё",
+    "all",
+    "скан",
+    "скана",
+    "сканов",
+    "сканы",
+    "рейт",
+    "рейта",
+    "рейтов",
+    "рейты",
+    "про",
+    "pro",
+    "прем",
+    "тариф",
+    "промокод",
+    "промо",
+}
+
+
+def _extract_target_and_args(tokens, reply_message=None):
+    """Находит @username / t.me / ID в любом месте аргументов команды и возвращает (user_id, rest_tokens, raw_candidate)."""
+    toks = [t.strip() for t in (tokens or []) if t and t.strip()]
+    explicit_miss = ""
+
+    for idx, tok in enumerate(toks):
+        low = tok.lower()
+        is_explicit = (
+            tok.startswith("@")
+            or (tok.isdigit() and len(tok) >= 5)
+            or low.startswith(("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/"))
+        )
+        if is_explicit:
+            tid = resolve_target_user(tok)
+            if tid:
+                return tid, toks[:idx] + toks[idx + 1 :], tok
+            if not explicit_miss:
+                explicit_miss = tok
+
+    for idx, tok in enumerate(toks):
+        low = tok.lower()
+        if tok.isdigit() or low in _NON_USER_CMD_TOKENS:
+            continue
+        if parse_promo_duration_token(tok) is not None:
+            continue
+        if get_plan_any(tok) is not None:
+            continue
+        tid = resolve_target_user(tok)
+        if tid:
+            return tid, toks[:idx] + toks[idx + 1 :], tok
+
+    if reply_message and getattr(reply_message, "from_user", None):
+        r_user = reply_message.from_user
+        if not getattr(r_user, "is_bot", False):
+            return int(r_user.id), toks, str(r_user.id)
+
+    return None, toks, explicit_miss
+
+
+def _format_user_not_found_msg(raw_candidate):
+    if raw_candidate:
+        return (
+            f"❌ Пользователь <code>{html.escape(raw_candidate)}</code> не найден в базе "
+            "(он должен хотя бы раз нажать /start, либо укажи его числовой ID)."
+        )
+    return "❌ Не указан пользователь. Укажи <code>@username</code> или числовой ID."
+
+
+def _parse_scans_amount_from_tokens(tokens):
+    """Извлекает количество сканов или флаг 'все' из аргументов команды."""
+    cleaned = [t.strip().lower() for t in (tokens or []) if t and t.strip()]
+    if not cleaned:
+        return None, False
+    if any(t in ("все", "всё", "all", "весь", "полностью") for t in cleaned):
+        return None, True
+    for tok in cleaned:
+        t = tok.lstrip("+")
+        if t.isdigit():
+            val = int(t)
+            return (val, False) if val > 0 else (None, False)
+        m = re.fullmatch(r"(\d{1,5})(?:скан(?:а|ов|ы)?|рейт(?:а|ов|ы)?|scans?|rates?|s)", t)
+        if m:
+            val = int(m.group(1))
+            return (val, False) if val > 0 else (None, False)
+    return None, False
+
+
 def handle_dot_staff_command(message):
     uid = message.from_user.id
     chat_id = message.chat.id
+    reply_msg = getattr(message, "reply_to_message", None)
     if not is_staff(uid):
         return False
 
@@ -7654,35 +8013,195 @@ def handle_dot_staff_command(message):
         safe_send_message(chat_id, f"✅ Пользователь <code>{tid}</code> разбанен.", parse_mode="HTML")
         return True
 
-    if low.startswith("снять про "):
-        tid = resolve_target_user(body[10:].strip())
+    if low.startswith(("снять модератора ", "забрать модератора ")):
+        if not is_adm:
+            safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
+            return True
+        tid, _, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
         if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
             return True
-        if is_admin(tid) and not is_adm:
-            safe_send_message(chat_id, "⛔️ Нельзя менять статус владельца.")
+        removed = remove_moderator_db(tid)
+        if removed:
+            safe_send_message(tid, "ℹ️ Твои права модератора сняты.")
+            safe_send_message(chat_id, f"✅ Модератор <code>{tid}</code> снят.", parse_mode="HTML")
+        else:
+            safe_send_message(chat_id, "ℹ️ Этот пользователь не был модератором.")
+        return True
+
+    if low.startswith(("снять промокод ", "забрать промокод ")):
+        if not is_adm:
+            safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
             return True
-        with db_conn() as conn:
-            conn.cursor().execute(
-                "UPDATE users SET is_premium = 0, pro_tier = 0, pro_until = 0, pro_source = '', pro_daily_limit = 0, pro_reminded_until = 0, daily_used = 0, daily_reset_date = '' WHERE user_id = ?",
-                (tid,),
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        code = rest[0].strip().upper() if rest else None
+        ok, res_msg = revoke_promocode_from_user(tid, code)
+        if ok:
+            safe_send_message(chat_id, f"✅ Пользователь <code>{tid}</code>: {res_msg}", parse_mode="HTML")
+            safe_send_message(tid, f"ℹ️ Администратор отозвал промокод: {res_msg}", parse_mode="HTML")
+        else:
+            safe_send_message(chat_id, f"⚠️ {res_msg}", parse_mode="HTML")
+        return True
+
+    if low.startswith(("снять тариф ", "забрать тариф ")):
+        if not is_adm:
+            safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
+            return True
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        if not rest:
+            safe_send_message(chat_id, "Формат: <code>. забрать тариф @user pro24h</code>", parse_mode="HTML")
+            return True
+        pid = rest[0].strip().lower()
+        plan = get_plan_any(pid)
+        if not plan:
+            safe_send_message(chat_id, f"❌ Тариф <code>{html.escape(pid)}</code> не найден.", parse_mode="HTML")
+            return True
+        _, desc = revoke_plan_from_user(tid, pid)
+        safe_send_message(
+            chat_id,
+            f"✅ Тариф <b>{html.escape(plan['title'])}</b> отозван у <code>{tid}</code> ({html.escape(desc)}).",
+            parse_mode="HTML",
+        )
+        safe_send_message(
+            tid,
+            f"ℹ️ Администратор отозвал тариф <b>{html.escape(plan['title'])}</b> ({html.escape(desc)}).",
+            parse_mode="HTML",
+        )
+        return True
+
+    if low.startswith(("снять про ", "забрать про ")):
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        if (is_admin(tid) or is_moderator(tid)) and not is_adm:
+            safe_send_message(chat_id, "⛔️ Нельзя менять статус владельца или другого модератора.")
+            return True
+
+        dur_sec = None
+        if rest:
+            low_rest = [t.lower() for t in rest]
+            if not any(t in ("все", "всё", "all", "полностью", "навсегда", "life", "forever") for t in low_rest):
+                parsed_sec, is_forever = parse_duration_from_tokens(rest)
+                if not is_forever:
+                    if not parsed_sec:
+                        safe_send_message(
+                            chat_id,
+                            "⚠️ Неверный срок для списания PRO. Примеры: <code>. снять про @user</code>, "
+                            "<code>. забрать про @user сутки</code>, <code>. забрать про @user 7д</code>.",
+                            parse_mode="HTML",
+                        )
+                        return True
+                    dur_sec = parsed_sec
+
+        st, new_until = revoke_pro_from_user(tid, duration_sec=dur_sec)
+        if st == "none":
+            safe_send_message(chat_id, f"ℹ️ У пользователя <code>{tid}</code> нет активного PRO.", parse_mode="HTML")
+        elif st == "reduced":
+            safe_send_message(
+                chat_id,
+                f"✅ Срок PRO у <code>{tid}</code> сокращён на <b>{format_duration_human(dur_sec)}</b> "
+                f"(новый срок: до <b>{format_datetime_from_ts(new_until)}</b>).",
+                parse_mode="HTML",
             )
-        safe_send_message(chat_id, f"✅ PRO снят у пользователя <code>{tid}</code>.", parse_mode="HTML")
+            safe_send_message(
+                tid,
+                f"ℹ️ Администратор сократил срок твоей PRO-подписки на <b>{format_duration_human(dur_sec)}</b> "
+                f"(действует до <b>{format_datetime_from_ts(new_until)}</b>).",
+                parse_mode="HTML",
+            )
+        else:
+            safe_send_message(chat_id, f"✅ PRO полностью снят у пользователя <code>{tid}</code>.", parse_mode="HTML")
+            safe_send_message(tid, "ℹ️ Администратор снял твою PRO-подписку.", parse_mode="HTML")
+        return True
+
+    if low.startswith(("забрать всё ", "забрать все ", "снять всё ", "снять все ")):
+        if not is_adm:
+            safe_send_message(chat_id, "⛔️ Полный отзыв доступа доступен только владельцу.")
+            return True
+        tid, _, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        rem_scans, pro_removed, old_promo = revoke_all_from_user(tid)
+        details = [f"сканов списано: <b>{rem_scans}</b>"]
+        if pro_removed:
+            details.append("PRO: <b>снят</b>")
+        if old_promo:
+            details.append(f"промокод <code>{html.escape(old_promo)}</code>: <b>снят</b>")
+        safe_send_message(
+            chat_id,
+            f"✅ У пользователя <code>{tid}</code> всё отозвано ({', '.join(details)}).",
+            parse_mode="HTML",
+        )
+        safe_send_message(
+            tid,
+            "ℹ️ Администратор обнулил выданный доступ и баланс сканов на твоём аккаунте.",
+            parse_mode="HTML",
+        )
+        return True
+
+    if low.startswith(("забрать сканы ", "снять сканы ", "забрать ", "снять ")):
+        parts = body.split()
+        is_explicit_scans = len(parts) >= 2 and parts[1].lower() in ("сканы", "сканов", "скан", "рейты", "рейтов")
+        arg_tokens = parts[2:] if is_explicit_scans else parts[1:]
+        tid, rest, raw_c = _extract_target_and_args(arg_tokens, reply_message=reply_msg)
+        if not tid:
+            safe_send_message(
+                chat_id,
+                _format_user_not_found_msg(raw_c)
+                + "\nФормат: <code>. забрать @user 5</code> или <code>. забрать @user все</code>",
+                parse_mode="HTML",
+            )
+            return True
+        if (is_admin(tid) or is_moderator(tid)) and not is_adm:
+            safe_send_message(chat_id, "⛔️ Нельзя списывать сканы у владельца или другого модератора.")
+            return True
+
+        amt, take_all = _parse_scans_amount_from_tokens(rest)
+        if not take_all and amt is None:
+            safe_send_message(
+                chat_id,
+                "Формат: <code>. забрать @user 5</code> или <code>. забрать @user все</code>",
+                parse_mode="HTML",
+            )
+            return True
+        if not is_adm and (take_all or amt > 100):
+            safe_send_message(chat_id, "⛔️ Модератор может списать максимум 100 сканов за раз (обнулить всё — только владелец).")
+            return True
+
+        removed, new_lim = revoke_scans_from_user(tid, amount=None if take_all else amt)
+        safe_send_message(
+            chat_id,
+            f"✅ Списано <b>-{removed} сканов</b> у пользователя <code>{tid}</code> (остаток: <b>{new_lim}</b>).",
+            parse_mode="HTML",
+        )
+        if removed > 0:
+            safe_send_message(
+                tid,
+                f"ℹ️ Администратор списал <b>{removed} сканов</b> с твоего баланса (остаток: <b>{new_lim}</b>).",
+                parse_mode="HTML",
+            )
         return True
 
     if low.startswith("выдать промокод "):
         if not is_adm:
             safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
             return True
-        parts = body.split()
-        if len(parts) < 4:
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        if not rest:
             safe_send_message(chat_id, "Формат: <code>. выдать промокод @user КОД</code>", parse_mode="HTML")
             return True
-        tid = resolve_target_user(parts[2])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        code = parts[3].strip().upper()
+        code = rest[0].strip().upper()
         ok, _, res_msg = activate_promocode_for_user(tid, code)
         if ok:
             safe_send_message(tid, res_msg, parse_mode="HTML")
@@ -7695,21 +8214,52 @@ def handle_dot_staff_command(message):
             safe_send_message(chat_id, f"⚠️ Не удалось выдать: {res_msg}", parse_mode="HTML")
         return True
 
+    if low.startswith("выдать тариф "):
+        if not is_adm:
+            safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу.")
+            return True
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
+            return True
+        if not rest:
+            safe_send_message(chat_id, "Формат: <code>. выдать тариф @user pro24h</code>", parse_mode="HTML")
+            return True
+        pid = rest[0].strip().lower()
+        plan = get_plan_any(pid)
+        if not plan:
+            safe_send_message(chat_id, f"❌ Тариф <code>{html.escape(pid)}</code> не найден.", parse_mode="HTML")
+            return True
+        apply_plan_to_user(tid, pid)
+        safe_send_message(
+            tid,
+            f"🎁 Администратор активировал тебе тариф: <b>{html.escape(plan['title'])}</b>!",
+            parse_mode="HTML",
+        )
+        safe_send_message(
+            chat_id,
+            f"✅ Тариф <b>{html.escape(plan['title'])}</b> (<code>{html.escape(pid)}</code>) выдан пользователю <code>{tid}</code>.",
+            parse_mode="HTML",
+        )
+        return True
+
     if low.startswith("выдать про "):
-        parts = body.split()
-        if len(parts) < 3:
+        tid, rest, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
+        if not tid:
             safe_send_message(
                 chat_id,
-                "Формат: <code>. выдать про @user 7д</code> (или <code>12ч</code>, <code>30м</code>, <code>навсегда</code>)",
+                _format_user_not_found_msg(raw_c)
+                + "\nПримеры: <code>. выдать про @user сутки</code>, <code>. выдать про на сутки @user</code>, <code>. выдать про @user 7д</code>",
                 parse_mode="HTML",
             )
             return True
-        tid = resolve_target_user(parts[2])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        dur_tok = parts[3].lower() if len(parts) >= 4 else "30д"
-        if dur_tok in ("навсегда", "life", "forever", "∞"):
+
+        if not rest:
+            dur_sec, is_forever = 30 * 86400, False
+        else:
+            dur_sec, is_forever = parse_duration_from_tokens(rest)
+
+        if is_forever:
             if not is_adm:
                 safe_send_message(chat_id, "⛔️ Выдавать PRO Навсегда может только владелец.")
                 return True
@@ -7723,11 +8273,13 @@ def handle_dot_staff_command(message):
             safe_send_message(chat_id, f"✅ Выдан <b>PRO Навсегда</b> пользователю <code>{tid}</code>.", parse_mode="HTML")
             return True
 
-        dur_sec = parse_promo_duration_token(dur_tok)
-        if dur_sec is None and dur_tok.isdigit():
-            dur_sec = int(dur_tok) * 86400
         if not dur_sec:
-            safe_send_message(chat_id, "⚠️ Неверный срок. Пример: <code>30м</code>, <code>12ч</code>, <code>7д</code>, <code>1мес</code>.", parse_mode="HTML")
+            safe_send_message(
+                chat_id,
+                "⚠️ Неверный срок. Примеры: <code>сутки</code>, <code>на сутки</code>, <code>24ч</code>, "
+                "<code>30м</code>, <code>7д</code>, <code>1мес</code>, <code>навсегда</code>.",
+                parse_mode="HTML",
+            )
             return True
         if not is_adm and dur_sec > 30 * 86400:
             safe_send_message(chat_id, "⛔️ Модератор может выдавать PRO максимум на 30 дней.")
@@ -7749,16 +8301,22 @@ def handle_dot_staff_command(message):
         )
         return True
 
-    if low.startswith("выдать "):
+    if low.startswith(("выдать сканы ", "выдать ")):
         parts = body.split()
-        if len(parts) < 3 or not parts[2].isdigit():
+        is_explicit_scans = len(parts) >= 2 and parts[1].lower() in ("сканы", "сканов", "скан", "рейты", "рейтов")
+        arg_tokens = parts[2:] if is_explicit_scans else parts[1:]
+        tid, rest, raw_c = _extract_target_and_args(arg_tokens, reply_message=reply_msg)
+        if not tid:
+            safe_send_message(
+                chat_id,
+                _format_user_not_found_msg(raw_c) + "\nФормат: <code>. выдать @user 5</code>",
+                parse_mode="HTML",
+            )
+            return True
+        amt, _ = _parse_scans_amount_from_tokens(rest)
+        if not amt:
             safe_send_message(chat_id, "Формат: <code>. выдать @user 5</code>", parse_mode="HTML")
             return True
-        tid = resolve_target_user(parts[1])
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        amt = int(parts[2])
         if not is_adm and amt > 100:
             safe_send_message(chat_id, "⛔️ Модератор может выдать максимум 100 сканов за раз.")
             return True
@@ -8076,9 +8634,9 @@ def handle_dot_staff_command(message):
         return True
 
     if low.startswith("добавить модератора "):
-        tid = resolve_target_user(body[20:].strip())
+        tid, _, raw_c = _extract_target_and_args(body.split()[2:], reply_message=reply_msg)
         if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден (он должен хотя бы раз нажать /start).")
+            safe_send_message(chat_id, _format_user_not_found_msg(raw_c), parse_mode="HTML")
             return True
         if is_admin(tid):
             safe_send_message(chat_id, "ℹ️ Этот пользователь уже является владельцем.")
@@ -8086,19 +8644,6 @@ def handle_dot_staff_command(message):
         add_moderator_db(tid, added_by=uid)
         safe_send_message(tid, "🛡 Тебе выданы права <b>Модератора</b>! Используй кнопку панели в /start или <code>. помощь</code>.", parse_mode="HTML")
         safe_send_message(chat_id, f"✅ Пользователь <code>{tid}</code> назначен модератором.", parse_mode="HTML")
-        return True
-
-    if low.startswith("снять модератора "):
-        tid = resolve_target_user(body[17:].strip())
-        if not tid:
-            safe_send_message(chat_id, "❌ Пользователь не найден.")
-            return True
-        removed = remove_moderator_db(tid)
-        if removed:
-            safe_send_message(tid, "ℹ️ Твои права модератора сняты.")
-            safe_send_message(chat_id, f"✅ Модератор <code>{tid}</code> снят.", parse_mode="HTML")
-        else:
-            safe_send_message(chat_id, "ℹ️ Этот пользователь не был модератором.")
         return True
 
     if low in ("промокоды", "промо", "promos"):
