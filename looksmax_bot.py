@@ -4059,9 +4059,44 @@ def _classify_face_shape(face_h, cheek_w, forehead_w, jaw_w, fwhr=None, lower_ja
 
 
 def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
-    mid_indices = [10, 9, 168, 6, 1, 2, 164, 0, 17, 152]
-    mid_x = float(np.median([aligned_pts[i][0] for i in mid_indices]))
     scale = max(1e-5, float(cheek_w))
+
+    ang_eyes_in = math.atan2(
+        aligned_pts[362][1] - aligned_pts[133][1],
+        max(1.0, aligned_pts[362][0] - aligned_pts[133][0]),
+    )
+    ang_cheeks = math.atan2(
+        aligned_pts[454][1] - aligned_pts[234][1],
+        max(1.0, aligned_pts[454][0] - aligned_pts[234][0]),
+    )
+    ang_mouth = math.atan2(
+        aligned_pts[291][1] - aligned_pts[61][1],
+        max(1.0, aligned_pts[291][0] - aligned_pts[61][0]),
+    )
+    ang_mid = math.atan2(
+        aligned_pts[9][0] - aligned_pts[152][0],
+        max(1.0, aligned_pts[152][1] - aligned_pts[9][1]),
+    )
+    res_roll = max(
+        -0.12,
+        min(
+            0.12,
+            0.25 * ang_eyes_in + 0.25 * ang_cheeks + 0.10 * ang_mouth + 0.10 * ang_mid,
+        ),
+    )
+
+    if abs(res_roll) > 1e-4:
+        cos_a = math.cos(-res_roll)
+        sin_a = math.sin(-res_roll)
+        pts = [
+            (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+            for x, y in aligned_pts
+        ]
+    else:
+        pts = aligned_pts
+
+    mid_indices = [10, 9, 168, 6, 1, 2, 0, 152]
+    mid_x = float(np.median([pts[i][0] for i in mid_indices]))
 
     zone_pairs = {
         "eyes": [(33, 263), (133, 362), (159, 386), (145, 374), (130, 359)],
@@ -4071,40 +4106,96 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
     }
 
     yaw_abs = abs(float(yaw_deg))
-    yaw_x_weight = max(0.72, 1.0 - max(0.0, yaw_abs - 3.0) * 0.015)
+    yaw_x_weight = max(0.48, 1.0 - max(0.0, yaw_abs - 3.0) * 0.032)
+
+    l_eh = (
+        abs(pts[145][1] - pts[159][1])
+        + abs(pts[153][1] - pts[158][1])
+        + abs(pts[144][1] - pts[160][1])
+    ) / 3.0
+    r_eh = (
+        abs(pts[374][1] - pts[386][1])
+        + abs(pts[380][1] - pts[385][1])
+        + abs(pts[373][1] - pts[387][1])
+    ) / 3.0
+    eh_diff = abs(l_eh - r_eh) / max(1.0, (l_eh + r_eh) * 0.5)
+
+    l_ew = math.hypot(pts[133][0] - pts[33][0], pts[133][1] - pts[33][1])
+    r_ew = math.hypot(pts[263][0] - pts[362][0], pts[263][1] - pts[362][1])
+    ew_diff = abs(l_ew - r_ew) / max(1.0, (l_ew + r_ew) * 0.5) * yaw_x_weight
+
+    lt_deg = math.degrees(math.atan2(pts[133][1] - pts[33][1], max(1.0, pts[133][0] - pts[33][0])))
+    rt_deg = math.degrees(math.atan2(pts[362][1] - pts[263][1], max(1.0, pts[263][0] - pts[362][0])))
+    tilt_diff = abs(lt_deg - rt_deg)
+
+    l_bg = max(1.0, pts[159][1] - (pts[52][1] + pts[65][1]) * 0.5)
+    r_bg = max(1.0, pts[386][1] - (pts[282][1] + pts[295][1]) * 0.5)
+    bg_diff = abs(l_bg - r_bg) / max(1.0, (l_bg + r_bg) * 0.5)
+
+    l_nw = abs(pts[2][0] - pts[64][0])
+    r_nw = abs(pts[294][0] - pts[2][0])
+    nw_diff = abs(l_nw - r_nw) / max(1.0, (l_nw + r_nw) * 0.5) * yaw_x_weight
+
+    l_mw = abs(pts[0][0] - pts[61][0])
+    r_mw = abs(pts[291][0] - pts[0][0])
+    mw_diff = abs(l_mw - r_mw) / max(1.0, (l_mw + r_mw) * 0.5) * yaw_x_weight
+    mouth_slant = abs(pts[61][1] - pts[291][1]) / max(1.0, abs(pts[291][0] - pts[61][0]))
+
+    jaw_y_diff = abs(pts[172][1] - pts[397][1]) / scale
+    jaw_x_diff = abs(abs(mid_x - pts[172][0]) - abs(pts[397][0] - mid_x)) / scale * yaw_x_weight
+
+    local_pen = {
+        "eyes": min(
+            8.0,
+            max(0.0, eh_diff - 0.03) * 28.0
+            + max(0.0, ew_diff - 0.025) * 22.0
+            + max(0.0, tilt_diff - 1.2) * 0.9,
+        ),
+        "brows": min(7.0, max(0.0, bg_diff - 0.04) * 20.0),
+        "nose_mouth": min(
+            7.0,
+            max(0.0, nw_diff - 0.04) * 16.0
+            + max(0.0, mw_diff - 0.04) * 16.0
+            + max(0.0, mouth_slant - 0.025) * 35.0,
+        ),
+        "contour": min(
+            6.0,
+            max(0.0, jaw_y_diff - 0.012) * 140.0
+            + max(0.0, jaw_x_diff - 0.015) * 120.0,
+        ),
+    }
 
     zone_scores = {}
     for zname, pairs in zone_pairs.items():
         z_errs = []
         for l_idx, r_idx in pairs:
-            lx, ly = aligned_pts[l_idx][0], aligned_pts[l_idx][1]
-            rx, ry = aligned_pts[r_idx][0], aligned_pts[r_idx][1]
+            lx, ly = pts[l_idx][0], pts[l_idx][1]
+            rx, ry = pts[r_idx][0], pts[r_idx][1]
             dl = abs(mid_x - lx)
             dr = abs(rx - mid_x)
             err_x = abs(dl - dr) / scale * yaw_x_weight
-            err_y = abs(ly - ry) / scale * 1.20
-            err_total = math.hypot(err_x, err_y)
-            z_errs.append(err_total)
+            err_y = abs(ly - ry) / scale * 1.35
+            z_errs.append(math.hypot(err_x, err_y))
         if z_errs:
             z_mean = float(np.mean(z_errs))
             z_p80 = float(np.percentile(z_errs, 80))
-            z_comb = 0.6 * z_mean + 0.4 * z_p80
+            z_comb = 0.55 * z_mean + 0.45 * z_p80
         else:
-            z_comb = 0.03
-        z_pct = max(68.0, min(97.0, 100.0 - z_comb * 430.0))
-        zone_scores[zname] = round(z_pct, 1)
+            z_comb = 0.02
+        z_pct = 98.5 - z_comb * 720.0 - local_pen.get(zname, 0.0)
+        zone_scores[zname] = round(max(62.0, min(96.5, z_pct)), 1)
 
-    axis_x = (aligned_pts[10][0] + aligned_pts[168][0]) * 0.5
-    mouth_cx = (aligned_pts[0][0] + aligned_pts[17][0]) * 0.5
-    nose_yaw_tol = min(0.014, yaw_abs * 0.0011)
-    dev_nose = max(0.0, abs(aligned_pts[1][0] - axis_x) / scale - nose_yaw_tol) * yaw_x_weight
-    dev_phil = abs(aligned_pts[2][0] - axis_x) / scale * yaw_x_weight
+    axis_x = (pts[10][0] + pts[9][0] + pts[168][0]) / 3.0
+    mouth_cx = (pts[0][0] + pts[17][0]) * 0.5
+    nose_yaw_tol = min(0.018, yaw_abs * 0.0014)
+    dev_nose = max(0.0, abs(pts[1][0] - axis_x) / scale - nose_yaw_tol) * yaw_x_weight
+    dev_phil = abs(pts[2][0] - axis_x) / scale * yaw_x_weight
     dev_mouth = abs(mouth_cx - axis_x) / scale * yaw_x_weight
-    dev_chin = abs(aligned_pts[152][0] - axis_x) / scale * yaw_x_weight
+    dev_chin = abs(pts[152][0] - axis_x) / scale * yaw_x_weight
     axis_dev = 0.30 * dev_nose + 0.15 * dev_phil + 0.25 * dev_mouth + 0.30 * dev_chin
     axis_peak = max(dev_nose, dev_phil, dev_mouth, dev_chin)
     axis_metric = 0.6 * axis_dev + 0.4 * axis_peak
-    axis_penalty = min(12.0, max(0.0, axis_metric - 0.007) * 200.0)
+    axis_penalty = min(14.0, max(0.0, axis_metric - 0.005) * 260.0)
 
     overall = (
         zone_scores["eyes"] * 0.34
@@ -4112,7 +4203,9 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
         + zone_scores["nose_mouth"] * 0.22
         + zone_scores["contour"] * 0.26
     ) - axis_penalty
-    overall = round(max(70.0, min(97.0, overall)), 1)
+    if overall < 76.0:
+        overall = 76.0 - (76.0 - overall) * 0.65
+    overall = round(max(65.0, min(96.5, overall)), 1)
     return overall, zone_scores
 
 
@@ -5045,9 +5138,9 @@ def normalize_profile_scores(part1, gender="m"):
         return None, None, None, "", {}
 
     params = {}
-    w_sum = 0.0
-    w_tot = 0.0
+    weights_map = {}
     for label, pattern, weight in cfg["profile_param_rules"]:
+        weights_map[label] = weight
         m = re.search(
             rf"(?im)^[\s•\-]*(?:\d+[.)]\s*)?{pattern}[^0-9\n]*?(\d+(?:[.,]\d+)?)\s*(?:/\s*(?:10|8))?",
             raw,
@@ -5056,21 +5149,48 @@ def normalize_profile_scores(part1, gender="m"):
             try:
                 val = calibrate_single_score(float(m.group(1).replace(",", ".")))
                 params[label] = val
-                w_sum += val * weight
-                w_tot += weight
             except ValueError:
                 continue
 
     if len(params) < 4:
         return None, None, None, "", {}
 
+    present_w_sum = sum(params[k] * weights_map.get(k, 0.15) for k in params)
+    present_w_tot = sum(weights_map.get(k, 0.15) for k in params)
+    fallback_val = round(present_w_sum / max(1e-6, present_w_tot), 1)
+    for label, _, _ in cfg["profile_param_rules"]:
+        if label not in params:
+            params[label] = fallback_val
+
+    core_keys = (
+        ("Проекция подбородка", "Проекция максиллы", "Чёткость угла челюсти")
+        if g == "m"
+        else ("Проекция максиллы", "Профиль носа", "Баланс подбородка")
+    )
+    core_avg = sum(params[k] for k in core_keys) / float(len(core_keys))
+
+    if "Гармония профиля" in params and params["Гармония профиля"] > core_avg + 0.25:
+        params["Гармония профиля"] = round(core_avg + 0.25, 1)
+
+    w_sum = sum(params[label] * weight for label, _, weight in cfg["profile_param_rules"])
+    w_tot = sum(weight for _, _, weight in cfg["profile_param_rules"])
     final_raw = w_sum / max(1e-6, w_tot)
+
+    struct_vals = [v for k, v in params.items() if k != "Гармония профиля"]
+    min_struct = min(struct_vals) if struct_vals else final_raw
+    weak_cnt = sum(1 for v in struct_vals if v <= 5.5)
+
+    if final_raw > core_avg + 0.25:
+        final_raw = core_avg + 0.25
+
+    if weak_cnt >= 2 and final_raw > 6.0:
+        final_raw = min(6.3, 6.0 + (final_raw - 6.0) * 0.35)
+    elif min_struct <= 5.4 and final_raw > 6.4:
+        final_raw = min(6.7, 6.4 + (final_raw - 6.4) * 0.35)
+
     if final_raw > 8.5:
         final_raw = 8.5 + (final_raw - 8.5) * 0.35
     final_score = round(max(1.0, min(9.2, final_raw)), 1)
-    for label, _, _ in cfg["profile_param_rules"]:
-        if label not in params:
-            params[label] = final_score
 
     category = category_by_score(final_score, gender=g)
     m_verd = re.search(r"(?im)^Вердикт[:\s]+(.+)$", raw)
