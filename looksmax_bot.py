@@ -4100,7 +4100,8 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
     }
 
     yaw_abs = abs(float(yaw_deg))
-    yaw_x_weight = max(0.48, 1.0 - max(0.0, yaw_abs - 3.0) * 0.032)
+    yaw_x_weight = max(0.32, 1.0 - max(0.0, yaw_abs - 2.5) * 0.042)
+    axis_yaw_comp = max(0.35, 1.0 - max(0.0, yaw_abs - 4.0) * 0.055)
 
     l_eh = (
         abs(pts[145][1] - pts[159][1])
@@ -4181,7 +4182,7 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
 
     axis_x = (pts[10][0] + pts[9][0] + pts[168][0]) / 3.0
     mouth_cx = (pts[0][0] + pts[17][0]) * 0.5
-    nose_yaw_tol = min(0.018, yaw_abs * 0.0014)
+    nose_yaw_tol = min(0.022, yaw_abs * 0.0018)
     dev_nose = max(0.0, abs(pts[1][0] - axis_x) / scale - nose_yaw_tol) * yaw_x_weight
     dev_phil = abs(pts[2][0] - axis_x) / scale * yaw_x_weight
     dev_mouth = abs(mouth_cx - axis_x) / scale * yaw_x_weight
@@ -4189,7 +4190,7 @@ def _compute_18pair_symmetry(aligned_pts, cheek_w, yaw_deg):
     axis_dev = 0.30 * dev_nose + 0.15 * dev_phil + 0.25 * dev_mouth + 0.30 * dev_chin
     axis_peak = max(dev_nose, dev_phil, dev_mouth, dev_chin)
     axis_metric = 0.6 * axis_dev + 0.4 * axis_peak
-    axis_penalty = min(14.0, max(0.0, axis_metric - 0.005) * 260.0)
+    axis_penalty = min(14.0, max(0.0, axis_metric - 0.005) * 260.0) * axis_yaw_comp
 
     overall = (
         zone_scores["eyes"] * 0.34
@@ -4468,15 +4469,18 @@ def format_geometry_for_prompt(geom):
     if not geom:
         return ""
     sym_val = float(geom.get("symmetry_pct", 86.0))
-    if sym_val < 81.0:
-        sym_hint = "(ниже 81% — заметная асимметрия, учитывай при оценке Гармонии и Пропорций)"
+    yaw_abs = abs(float(geom.get("yaw_deg", 0.0)))
+    if sym_val < 76.0 and yaw_abs < 8.0:
+        sym_hint = "(ниже 76% при прямом ракурсе — заметная асимметрия, учитывай при оценке Гармонии и Пропорций)"
+    elif sym_val < 83.0 and yaw_abs >= 6.0:
+        sym_hint = "(снижена из-за лёгкого поворота головы yaw — НЕ снижай за это Гармонию и Пропорции)"
     else:
-        sym_hint = "(83–95% — нормальный/высокий уровень; НЕ снижай за это Гармонию)"
+        sym_hint = "(нормальный/высокий уровень; НЕ снижай за это Гармонию)"
 
     lines = [
         f"СПРАВОЧНЫЕ 2D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ "
         "(ТОЛЬКО СЫРЫЕ ЦИФРЫ — ОНИ НЕ ОТРАЖАЮТ 3D-РЕЛЬЕФ КОСТЕЙ, HOODING ГЛАЗ И ВПАЛОСТЬ ЩЁК, ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ; "
-        "для скульптурного ромбовидного типажа Prettyboy/Runway с острыми скулами 2D FWHR 1.74–1.85 является нормой, а не дефектом):",
+        "для скульптурного ромбовидного типажа Prettyboy/Runway с острыми скулами 2D FWHR 1.74–1.88 является нормой, а не дефектом):",
         f"- Поза головы: yaw {geom.get('yaw_deg', 0):+.1f}°, pitch {geom.get('pitch_deg', 0):+.1f}°",
         f"- 18-парная 2D-симметрия: {sym_val:.1f}% {sym_hint}",
     ]
@@ -4499,7 +4503,13 @@ def format_geometry_for_prompt(geom):
     for m in geom.get("metrics") or []:
         disp = m.get("display") or ""
         if disp:
-            lines.append(f"  • {m['name']}: {disp} ({m['norm']})")
+            if m.get("name") == "FWHR":
+                lines.append(
+                    f"  • {m['name']}: {disp} "
+                    "(1.74–1.88 — норма для узкого/ромбовидного Prettyboy, 1.90+ — широкий маскулинный)"
+                )
+            else:
+                lines.append(f"  • {m['name']}: {disp} ({m['norm']})")
 
     return "\n".join(lines)
 
@@ -4828,20 +4838,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     fwhr_val = float(geom["fwhr_val"]) if (geom and geom.get("fwhr_val") is not None) else None
     ear_val = float(geom["eye_aspect_ratio"]) if (geom and geom.get("eye_aspect_ratio") is not None) else None
     sym_val = float(geom["symmetry_pct"]) if (geom and geom.get("symmetry_pct") is not None) else None
-
-    major_failo_names = ("FWHR", "Нос к межглазному", "Кантальный тилт", "ESR (глаза к лицу)")
-    major_failo_points = 0.0
-    for m_name in major_failo_names:
-        m_obj = geom_metrics_by_name.get(m_name)
-        if not m_obj:
-            continue
-        st = m_obj.get("status")
-        if st == "Зона роста":
-            major_failo_points += 1.0
-        elif st == "Далеко от идеала":
-            major_failo_points += 1.5
-    if sym_val is not None and sym_val < 81.0:
-        major_failo_points += 1.0 if sym_val >= 77.0 else 1.5
+    yaw_abs = abs(float(geom.get("yaw_deg", 0.0))) if geom else 0.0
 
     tilt_m = geom_metrics_by_name.get("Кантальный тилт")
     tilt_val = float(tilt_m["value"]) if (tilt_m and tilt_m.get("value") is not None) else None
@@ -4864,28 +4861,42 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         elif nm_ic_early.get("status") == "Зона роста" and params["Нос"] > 5.7:
             params["Нос"] = 5.7
 
-    sym_penalty = 0.0
-    if sym_val is not None and sym_val < 81.0:
-        sym_penalty = min(0.85, (81.0 - sym_val) * 0.18)
-
     core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
     core_avg = sum(core_vals) / len(core_vals) if core_vals else params.get("Гармония", 5.2)
 
     bone_vals = [params[k] for k in ("Скулы", "Подбородок") if k in params]
     bone_avg = sum(bone_vals) / len(bone_vals) if bone_vals else core_avg
 
+    major_failo_names = ("FWHR", "Нос к межглазному", "Кантальный тилт", "ESR (глаза к лицу)")
+    major_failo_points = 0.0
+    for m_name in major_failo_names:
+        if m_name == "FWHR" and bone_avg >= 6.4:
+            continue
+        m_obj = geom_metrics_by_name.get(m_name)
+        if not m_obj:
+            continue
+        st = m_obj.get("status")
+        if st == "Зона роста":
+            major_failo_points += 1.0
+        elif st == "Далеко от идеала":
+            major_failo_points += 1.5
+
+    sym_penalty = 0.0
+    if sym_val is not None and sym_val < 76.0 and yaw_abs < 10.0:
+        sym_penalty = min(0.35, (76.0 - sym_val) * 0.05)
+
     fwhr_prop_penalty = 0.0
-    if g == "m" and bone_avg < 6.0 and fwhr_val is not None and fwhr_val < 1.78:
-        fwhr_prop_penalty = min(0.35, (1.78 - fwhr_val) * 3.0)
+    if g == "m" and bone_avg < 5.2 and fwhr_val is not None and fwhr_val < 1.72:
+        fwhr_prop_penalty = min(0.15, (1.72 - fwhr_val) * 1.5)
 
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
         eff_bio = min(float(bio_score), core_avg + 0.35)
-        w_bio = 0.10 if (core_avg >= 6.5 and major_failo_points == 0.0) else (0.20 if g == "m" else 0.18)
+        w_bio = 0.08 if core_avg >= 6.6 else 0.16
         blended_prop = params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio
-        blended_prop -= fwhr_prop_penalty + sym_penalty * 0.65
+        blended_prop -= fwhr_prop_penalty + sym_penalty * 0.5
         params["Пропорции"] = round(max(1.0, min(SCALE_MAX, blended_prop)), 1)
-        if core_avg >= 6.5 and major_failo_points == 0.0:
+        if core_avg >= 6.6 and (not nm_ic_early or nm_ic_early.get("status") != "Далеко от идеала"):
             prop_floor = round(core_avg - 0.5, 1)
             if params["Пропорции"] < prop_floor:
                 params["Пропорции"] = prop_floor
@@ -4896,11 +4907,11 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     if "Гармония" in params:
         if sym_penalty > 0.0:
             params["Гармония"] = round(max(1.0, params["Гармония"] - sym_penalty), 1)
-        if frame_avg < 4.8 or bone_avg <= 4.7:
+        if frame_avg < 4.75 or bone_avg <= 4.65:
             harm_cap = min(core_avg + 0.15, frame_avg + 0.2)
-        elif g == "f" and bone_avg <= 5.3:
+        elif g == "f" and bone_avg <= 5.2:
             harm_cap = min(core_avg + 0.25, bone_avg + 0.35)
-        elif bone_avg <= 5.3:
+        elif bone_avg <= 5.2:
             harm_cap = min(core_avg + 0.25, bone_avg + 0.40)
         else:
             harm_cap = core_avg + 0.30
@@ -4922,7 +4933,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
         if (
             brow_metric
             and brow_metric.get("status") in ("Идеал", "Близко к идеалу")
-            and brow_sym >= 83.0
+            and brow_sym >= 82.0
             and not any(wb in low_txt for wb in weak_brow_words)
         ):
             brow_floor = round(
@@ -4961,7 +4972,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and nm_mo.get("status") in ("Идеал", "Близко к идеалу", "В норме")
             and not any(bw in low_txt for bw in bad_nose_words)
         ):
-            nose_cap = 7.6 if core_avg >= 7.0 else 7.0
+            nose_cap = 7.7 if core_avg >= 7.0 else 7.1
             nose_floor = round(min(nose_cap, max(4.4, harmony_ref - 0.5)), 1)
             if params["Нос"] < nose_floor:
                 params["Нос"] = nose_floor
@@ -4979,7 +4990,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and lip_m.get("status") in ("Идеал", "Близко к идеалу")
             and not any(bw in low_txt for bw in bad_lip_words)
         ):
-            lip_cap = 7.6 if core_avg >= 7.0 else 7.0
+            lip_cap = 7.7 if core_avg >= 7.0 else 7.1
             lip_floor = round(min(lip_cap, max(4.4, harmony_ref - 0.5)), 1)
             if params["Губы"] < lip_floor:
                 params["Губы"] = lip_floor
@@ -5014,12 +5025,14 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     has_skin_defects = any(sw in low_txt for sw in skin_defect_words)
 
     if not has_skin_defects:
-        if harmony_ref < 5.5:
-            clean_skin_floor = round(min(6.4, max(5.2, harmony_ref + 0.4)), 1)
+        if harmony_ref < 5.0:
+            clean_skin_floor = round(min(5.8, max(5.0, harmony_ref + 0.5)), 1)
+        elif harmony_ref < 5.6:
+            clean_skin_floor = round(min(6.3, max(5.4, harmony_ref + 0.4)), 1)
         elif g == "f":
-            clean_skin_floor = round(min(6.9, max(5.7, harmony_ref)), 1)
+            clean_skin_floor = round(min(7.2, max(5.8, harmony_ref)), 1)
         else:
-            clean_skin_floor = round(min(7.5, max(6.0, harmony_ref)), 1)
+            clean_skin_floor = round(min(7.8, max(6.2, harmony_ref)), 1)
         if "Текстура кожи" in params and params["Текстура кожи"] < clean_skin_floor:
             params["Текстура кожи"] = clean_skin_floor
         if "Тон кожи" in params and params["Тон кожи"] < clean_skin_floor:
@@ -5072,20 +5085,20 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     else:
         final_raw = score_all
 
-    if frame_avg < 4.8 or bone_avg <= 4.7:
+    if frame_avg < 4.75 or bone_avg <= 4.65:
         final_raw = min(final_raw, core_avg + 0.2, frame_avg + 0.2)
-    elif bone_avg <= 5.3:
+    elif bone_avg <= 5.2:
         if g == "f":
-            final_raw = min(final_raw, core_avg + 0.25, bone_avg + 0.4)
+            final_raw = min(final_raw, core_avg + 0.25, bone_avg + 0.40)
         else:
             final_raw = min(final_raw, core_avg + 0.25, bone_avg + 0.45)
     elif final_raw > core_avg + 0.30:
         final_raw = core_avg + 0.30
 
     if sym_penalty > 0.0:
-        final_raw = max(1.0, final_raw - sym_penalty * 0.45)
+        final_raw = max(1.0, final_raw - sym_penalty * 0.4)
 
-    if g == "m":
+    if g == "m" and core_avg < 6.8:
         if major_failo_points >= 2.0 and final_raw > 6.1:
             final_raw = min(6.4, 6.1 + (final_raw - 6.1) * 0.35)
         elif major_failo_points >= 1.0 and final_raw > 6.3:
@@ -5174,7 +5187,7 @@ def normalize_profile_scores(part1, gender="m"):
     core_avg = sum(params[k] for k in core_keys) / float(len(core_keys))
 
     if "Гармония профиля" in params:
-        prof_harm_cap = core_avg + 0.15 if core_avg < 4.8 else core_avg + 0.25
+        prof_harm_cap = core_avg + 0.15 if core_avg < 4.75 else core_avg + 0.25
         if params["Гармония профиля"] > prof_harm_cap:
             params["Гармония профиля"] = round(prof_harm_cap, 1)
 
@@ -5185,9 +5198,9 @@ def normalize_profile_scores(part1, gender="m"):
     struct_vals = [v for k, v in params.items() if k != "Гармония профиля"]
     min_struct = min(struct_vals) if struct_vals else final_raw
     weak_cnt = sum(1 for v in struct_vals if v <= 5.5)
-    low_struct_cnt = sum(1 for v in struct_vals if v <= 4.7)
+    low_struct_cnt = sum(1 for v in struct_vals if v <= 4.6)
 
-    if core_avg < 4.8:
+    if core_avg < 4.75:
         final_raw = min(final_raw, core_avg + 0.15)
     elif final_raw > core_avg + 0.25:
         final_raw = core_avg + 0.25
@@ -5554,12 +5567,12 @@ def render_result_card(
             f_lbl = _fit_font(draw, "Симметрия", 142, 14, min_size=11, bold=False)
             draw.text((50, ry + 2), "Симметрия", font=f_lbl, fill=(226, 232, 240, 255))
             if sym_pct is not None:
-                s_col = (52, 211, 153, 255) if sym_pct >= 89.0 else ((76, 141, 255, 255) if sym_pct >= 83.0 else (245, 158, 11, 255))
+                s_col = (52, 211, 153, 255) if sym_pct >= 89.0 else ((76, 141, 255, 255) if sym_pct >= 81.0 else (245, 158, 11, 255))
                 draw.text((196, ry + 3), f"{sym_pct:.1f}%", font=f_sym_num, fill=s_col)
                 s_lbl, s_tone = (
                     ("Идеал", "green")
                     if sym_pct >= 93.0
-                    else (("Высокая", "green") if sym_pct >= 89.0 else (("В норме", "blue") if sym_pct >= 83.0 else ("Зона роста", "amber")))
+                    else (("Высокая", "green") if sym_pct >= 89.0 else (("В норме", "blue") if sym_pct >= 81.0 else ("Зона роста", "amber")))
                 )
                 pb, pbd, pfg = _tone_palette(s_tone)
                 _pill_card(draw, 260, ry, 148, 24, s_lbl, get_font(11, bold=True), pb, pbd, pfg, base_size=11, bold=True)
