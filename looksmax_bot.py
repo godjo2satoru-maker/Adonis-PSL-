@@ -367,6 +367,8 @@ _op_reward = {
     "value": CHANNEL_SUB_BONUS,
     "wave": 1,
 }
+_test_mode_lock = threading.Lock()
+_test_mode_enabled = False
 
 MAX_IMAGE_FILE_SIZE = 15 * 1024 * 1024
 MAX_DB_RESTORE_SIZE = 50 * 1024 * 1024
@@ -1148,6 +1150,7 @@ def restore_db_from_file(src_path):
     load_moderators_from_db()
     load_sponsors_from_db()
     load_op_reward_from_db()
+    load_test_mode_from_db()
 
     with db_conn() as conn:
         c = conn.cursor()
@@ -1715,6 +1718,45 @@ def set_op_reward_config(reward_type, value, bump_wave=False):
 def bump_op_reward_wave():
     cfg = get_op_reward_config()
     return set_op_reward_config(cfg["type"], cfg["value"], bump_wave=True)
+
+
+def load_test_mode_from_db():
+    global _test_mode_enabled
+    enabled = False
+    try:
+        with db_conn() as conn:
+            row = conn.cursor().execute(
+                "SELECT value FROM bot_settings WHERE key = 'test_mode'"
+            ).fetchone()
+        if row and str(row[0]).strip().lower() in ("1", "true", "on", "yes"):
+            enabled = True
+    except Exception as e:
+        log_error(f"load_test_mode_from_db: {e}")
+    with _test_mode_lock:
+        _test_mode_enabled = enabled
+    return enabled
+
+
+def is_test_mode_enabled():
+    with _test_mode_lock:
+        return bool(_test_mode_enabled)
+
+
+def set_test_mode(enabled):
+    global _test_mode_enabled
+    val = bool(enabled)
+    with db_conn() as conn:
+        conn.cursor().execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('test_mode', ?)",
+            ("1" if val else "0",),
+        )
+    with _test_mode_lock:
+        _test_mode_enabled = val
+    return val
+
+
+def is_blocked_by_test_mode(user_id):
+    return is_test_mode_enabled() and not is_admin(user_id)
 
 
 def parse_op_reward_token(tok, allow_plain_int=True):
@@ -4479,8 +4521,8 @@ def format_geometry_for_prompt(geom):
 
     lines = [
         f"СПРАВОЧНЫЕ 2D-ЗАМЕРЫ ПО {geom.get('points_count', 500)} ТОЧКАМ "
-        "(ТОЛЬКО СЫРЫЕ ЦИФРЫ — ОНИ НЕ ОТРАЖАЮТ 3D-РЕЛЬЕФ КОСТЕЙ, HOODING ГЛАЗ И ВПАЛОСТЬ ЩЁК, ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ; "
-        "для скульптурного ромбовидного типажа Prettyboy/Runway с острыми скулами 2D FWHR 1.74–1.88 является нормой, а не дефектом):",
+        "(ОЦЕНИВАЙ 3D-АНАТОМИЮ ГЛАЗАМИ, НО СТРОГО УЧИТЫВАЙ СТРУКТУРНЫЕ ПРОВАЛЫ — ЗОНЫ РОСТА И ДАЛЕКО ОТ ИДЕАЛА; "
+        "для модельного Prettyboy/Runway с острыми скулами 2D FWHR 1.75–1.88 является нормой, а FWHR < 1.75 — уже узкий вытянутый череп):",
         f"- Поза головы: yaw {geom.get('yaw_deg', 0):+.1f}°, pitch {geom.get('pitch_deg', 0):+.1f}°",
         f"- 18-парная 2D-симметрия: {sym_val:.1f}% {sym_hint}",
     ]
@@ -4493,7 +4535,7 @@ def format_geometry_for_prompt(geom):
     if geom.get("eye_aspect_ratio") is not None:
         lines.append(
             f"- Компактность разреза глаз (ширина/высота): {geom['eye_aspect_ratio']:.2f} "
-            "(обычно <3.0 открытые/средние, >=3.3 узкие компактные)"
+            "(<2.8 открытые обычные, 2.8–3.2 средние, >=3.3 узкие компактные)"
         )
     if geom.get("jaw_to_cheek") is not None:
         lines.append(f"- Ширина челюсти к скулам: {geom['jaw_to_cheek']:.3f}")
@@ -4503,13 +4545,14 @@ def format_geometry_for_prompt(geom):
     for m in geom.get("metrics") or []:
         disp = m.get("display") or ""
         if disp:
+            st = m.get("status", "")
             if m.get("name") == "FWHR":
                 lines.append(
-                    f"  • {m['name']}: {disp} "
-                    "(1.74–1.88 — норма для узкого/ромбовидного Prettyboy, 1.90+ — широкий маскулинный)"
+                    f"  • {m['name']}: {disp} — {st} "
+                    "(<1.75 узкий череп/зона роста, 1.75–1.88 норма для Prettyboy, 1.90+ широкий маскулинный)"
                 )
             else:
-                lines.append(f"  • {m['name']}: {disp} ({m['norm']})")
+                lines.append(f"  • {m['name']}: {disp} — {st} ({m['norm']})")
 
     return "\n".join(lines)
 
@@ -4843,35 +4886,33 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     tilt_m = geom_metrics_by_name.get("Кантальный тилт")
     tilt_val = float(tilt_m["value"]) if (tilt_m and tilt_m.get("value") is not None) else None
     if g == "m" and "Глаза" in params:
-        if ear_val is not None and ear_val < 2.55 and params["Глаза"] > 6.4:
-            params["Глаза"] = round(max(5.6, params["Глаза"] - 0.5), 1)
+        if ear_val is not None and ear_val < 2.75 and params["Глаза"] > 6.4:
+            params["Глаза"] = round(max(5.5, min(6.4, params["Глаза"] - 0.5)), 1)
         elif (
             tilt_val is not None
             and ear_val is not None
-            and tilt_val < 4.2
-            and ear_val < 3.05
-            and params["Глаза"] > 6.6
+            and tilt_val < 4.5
+            and ear_val < 3.25
+            and params["Глаза"] > 6.5
         ):
-            params["Глаза"] = 6.6
+            params["Глаза"] = 6.5
 
     nm_ic_early = geom_metrics_by_name.get("Нос к межглазному")
     if nm_ic_early and "Нос" in params:
-        if nm_ic_early.get("status") == "Далеко от идеала" and params["Нос"] > 5.0:
-            params["Нос"] = 5.0
-        elif nm_ic_early.get("status") == "Зона роста" and params["Нос"] > 5.7:
-            params["Нос"] = 5.7
+        if nm_ic_early.get("status") == "Далеко от идеала" and params["Нос"] > 4.8:
+            params["Нос"] = 4.8
+        elif nm_ic_early.get("status") == "Зона роста" and params["Нос"] > 5.4:
+            params["Нос"] = 5.4
 
-    core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
-    core_avg = sum(core_vals) / len(core_vals) if core_vals else params.get("Гармония", 5.2)
-
-    bone_vals = [params[k] for k in ("Скулы", "Подбородок") if k in params]
-    bone_avg = sum(bone_vals) / len(bone_vals) if bone_vals else core_avg
-
-    major_failo_names = ("FWHR", "Нос к межглазному", "Кантальный тилт", "ESR (глаза к лицу)")
+    major_failo_names = (
+        "FWHR",
+        "Нос к межглазному",
+        "Midface ratio",
+        "Кантальный тилт",
+        "ESR (глаза к лицу)",
+    )
     major_failo_points = 0.0
     for m_name in major_failo_names:
-        if m_name == "FWHR" and bone_avg >= 6.4:
-            continue
         m_obj = geom_metrics_by_name.get(m_name)
         if not m_obj:
             continue
@@ -4880,6 +4921,12 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             major_failo_points += 1.0
         elif st == "Далеко от идеала":
             major_failo_points += 1.5
+
+    core_vals = [params[k] for k in ("Глаза", "Скулы", "Подбородок") if k in params]
+    core_avg = sum(core_vals) / len(core_vals) if core_vals else params.get("Гармония", 5.2)
+
+    bone_vals = [params[k] for k in ("Скулы", "Подбородок") if k in params]
+    bone_avg = sum(bone_vals) / len(bone_vals) if bone_vals else core_avg
 
     sym_penalty = 0.0
     if sym_val is not None and sym_val < 76.0 and yaw_abs < 10.0:
@@ -4892,14 +4939,19 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     bio_score = (geom or {}).get("bio_score")
     if bio_score is not None and "Пропорции" in params:
         eff_bio = min(float(bio_score), core_avg + 0.35)
-        w_bio = 0.08 if core_avg >= 6.6 else 0.16
+        w_bio = 0.08 if (core_avg >= 6.6 and major_failo_points == 0.0) else 0.18
         blended_prop = params["Пропорции"] * (1.0 - w_bio) + eff_bio * w_bio
         blended_prop -= fwhr_prop_penalty + sym_penalty * 0.5
         params["Пропорции"] = round(max(1.0, min(SCALE_MAX, blended_prop)), 1)
-        if core_avg >= 6.6 and (not nm_ic_early or nm_ic_early.get("status") != "Далеко от идеала"):
+        if core_avg >= 6.6 and major_failo_points == 0.0:
             prop_floor = round(core_avg - 0.5, 1)
             if params["Пропорции"] < prop_floor:
                 params["Пропорции"] = prop_floor
+        elif g == "m":
+            if major_failo_points >= 2.0 and params["Пропорции"] > 6.0:
+                params["Пропорции"] = 6.0
+            elif major_failo_points >= 1.0 and params["Пропорции"] > 6.3:
+                params["Пропорции"] = 6.3
 
     frame_vals = [params[k] for k in ("Скулы", "Подбородок", "Пропорции") if k in params]
     frame_avg = sum(frame_vals) / len(frame_vals) if frame_vals else bone_avg
@@ -4915,6 +4967,11 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             harm_cap = min(core_avg + 0.25, bone_avg + 0.40)
         else:
             harm_cap = core_avg + 0.30
+        if g == "m":
+            if major_failo_points >= 2.0:
+                harm_cap = min(harm_cap, 6.2)
+            elif major_failo_points >= 1.0:
+                harm_cap = min(harm_cap, 6.4)
         if params["Гармония"] > harm_cap:
             params["Гармония"] = round(harm_cap, 1)
 
@@ -4972,7 +5029,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and nm_mo.get("status") in ("Идеал", "Близко к идеалу", "В норме")
             and not any(bw in low_txt for bw in bad_nose_words)
         ):
-            nose_cap = 7.7 if core_avg >= 7.0 else 7.1
+            nose_cap = 7.7 if (core_avg >= 7.0 and major_failo_points == 0.0) else 7.0
             nose_floor = round(min(nose_cap, max(4.4, harmony_ref - 0.5)), 1)
             if params["Нос"] < nose_floor:
                 params["Нос"] = nose_floor
@@ -4990,7 +5047,7 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
             and lip_m.get("status") in ("Идеал", "Близко к идеалу")
             and not any(bw in low_txt for bw in bad_lip_words)
         ):
-            lip_cap = 7.7 if core_avg >= 7.0 else 7.1
+            lip_cap = 7.7 if (core_avg >= 7.0 and major_failo_points == 0.0) else 7.0
             lip_floor = round(min(lip_cap, max(4.4, harmony_ref - 0.5)), 1)
             if params["Губы"] < lip_floor:
                 params["Губы"] = lip_floor
@@ -5098,11 +5155,11 @@ def normalize_adult_scores(part1, full_text="", geom=None, gender="m"):
     if sym_penalty > 0.0:
         final_raw = max(1.0, final_raw - sym_penalty * 0.4)
 
-    if g == "m" and core_avg < 6.8:
-        if major_failo_points >= 2.0 and final_raw > 6.1:
-            final_raw = min(6.4, 6.1 + (final_raw - 6.1) * 0.35)
-        elif major_failo_points >= 1.0 and final_raw > 6.3:
-            final_raw = min(6.6, 6.3 + (final_raw - 6.3) * 0.45)
+    if g == "m":
+        if major_failo_points >= 2.0 and final_raw > 6.0:
+            final_raw = min(6.2, 6.0 + (final_raw - 6.0) * 0.25)
+        elif major_failo_points >= 1.0 and final_raw > 6.2:
+            final_raw = min(6.4, 6.2 + (final_raw - 6.2) * 0.30)
 
     if final_raw > 8.5:
         final_raw = 8.5 + (final_raw - 8.5) * 0.35
@@ -6086,8 +6143,14 @@ def build_home_text(user_id):
     gender = get_user_gender(user_id)
     g_label = "👩 Женская" if gender == "f" else "👨 Мужская"
     status_line = format_pro_status_line(user_id, free_limit, pro_tier, pro_until)
+    test_banner = (
+        "\n🔴 <b>ТЕСТ-РЕЖИМ ВКЛЮЧЁН</b> (бот отвечает только владельцу)\n"
+        if is_admin(user_id) and is_test_mode_enabled()
+        else ""
+    )
     return (
-        "<b>ADONIS PSL — Биометрический анализ лица</b>\n\n"
+        "<b>ADONIS PSL — Биометрический анализ лица</b>\n"
+        f"{test_banner}\n"
         f"{status_line}\n"
         f"🎯 Активная шкала: <b>{g_label} (1.0–10.0)</b>\n\n"
         "<b>Что умеет бот:</b>\n"
@@ -7170,10 +7233,13 @@ def send_crypto_invoice_for_plan(chat_id, user_id, plan_id):
 def build_staff_panel(user_id):
     is_adm = is_admin(user_id)
     role_title = "👑 Админ-панель (Владелец)" if is_adm else "🛡 Панель модератора"
-    lines = [
-        f"<b>{role_title}</b>\n",
-        "Выбери раздел кнопкой ниже или используй быстрые команды через точку (<code>. помощь</code>).",
-    ]
+    tm_on = is_test_mode_enabled()
+    lines = [f"<b>{role_title}</b>\n"]
+    if is_adm and tm_on:
+        lines.append("🔴 <b>Тест-режим ВКЛЮЧЁН</b> (бот отвечает только владельцу)\n")
+    lines.append(
+        "Выбери раздел кнопкой ниже или используй быстрые команды через точку (<code>. помощь</code>)."
+    )
     kb = InlineKeyboardMarkup(row_width=2)
     kb.row(
         InlineKeyboardButton("📊 Статистика", callback_data="staff:stats"),
@@ -7200,7 +7266,11 @@ def build_staff_panel(user_id):
             InlineKeyboardButton("💾 Бэкап БД", callback_data="staff:backup"),
             InlineKeyboardButton("📥 Восстановить БД", callback_data="staff:restore"),
         )
-        kb.row(InlineKeyboardButton("🗑 Очистить кэш", callback_data="staff:clearcache"))
+        tm_btn = "🔴 Тест-режим: ВКЛ" if tm_on else "🛠 Тест-режим: ВЫКЛ"
+        kb.row(
+            InlineKeyboardButton("🗑 Очистить кэш", callback_data="staff:clearcache"),
+            InlineKeyboardButton(tm_btn, callback_data="staff:testmode"),
+        )
     kb.row(InlineKeyboardButton("⬅️ Главное меню", callback_data="menu:home"))
     return "\n".join(lines), kb
 
@@ -7285,6 +7355,7 @@ def build_stats_text():
     mods_cnt = len(list_moderators_db())
     op_cnt = len(get_required_bonus_channels())
     models_s = ", ".join(get_active_models())
+    tm_status = "🔴 ВКЛ (только владелец)" if is_test_mode_enabled() else "выкл"
     return (
         "<b>📊 Статистика Adonis PSL Bot</b>\n\n"
         f"👥 Пользователей: <b>{total_users}</b> (в бане: {banned_users})\n"
@@ -7302,7 +7373,8 @@ def build_stats_text():
         f"⭐ Выручка Stars: <b>{stars_sum} ⭐</b> ({stars_cnt} опл.)\n"
         f"🤖 Выручка CryptoBot: <b>{crypto_sum} ₽</b> ({crypto_cnt} опл.)\n"
         f"🧠 Модели ИИ: <code>{html.escape(models_s)}</code>\n"
-        f"📐 MediaPipe 500pts: <b>{'активен' if is_mediapipe_available() else 'отключён'}</b>"
+        f"📐 MediaPipe 500pts: <b>{'активен' if is_mediapipe_available() else 'отключён'}</b>\n"
+        f"🛠 Тест-режим: <b>{tm_status}</b>"
     )
 
 
@@ -7895,6 +7967,7 @@ def build_staff_help_text(user_id):
     if is_adm:
         txt += (
             "\n<b>Только для владельца:</b>\n"
+            "• <code>. тест [вкл|выкл]</code> — тест-режим (бот отвечает только владельцу)\n"
             "• <code>. выдать тариф @user pro24h</code> / <code>. забрать тариф @user pro24h</code>\n"
             "• <code>. выдать промокод @user КОД</code> / <code>. забрать промокод @user [КОД]</code>\n"
             "• <code>. забрать всё @user</code> — забрать все сканы, PRO и скидку разом\n"
@@ -8474,6 +8547,36 @@ def handle_dot_staff_command(message):
         safe_send_message(chat_id, "⛔️ Эта команда доступна только владельцу бота.")
         return True
 
+    if low in ("тест", "тестрежим", "тест режим", "test", "testmode"):
+        cur = is_test_mode_enabled()
+        safe_send_message(
+            chat_id,
+            f"🛠 Тест-режим сейчас: <b>{'🔴 ВКЛЮЧЁН (бот отвечает только владельцу)' if cur else '✅ ВЫКЛЮЧЕН (бот работает для всех)'}</b>\n\n"
+            "Управление:\n"
+            "• <code>. тест вкл</code> — включить\n"
+            "• <code>. тест выкл</code> — выключить",
+            parse_mode="HTML",
+        )
+        return True
+
+    if low in ("тест вкл", "тест on", "тест 1", "test on", "test 1"):
+        set_test_mode(True)
+        safe_send_message(
+            chat_id,
+            "🔴 <b>Тест-режим ВКЛЮЧЁН.</b>\nТеперь бот отвечает только владельцу, остальных полностью игнорирует.",
+            parse_mode="HTML",
+        )
+        return True
+
+    if low in ("тест выкл", "тест off", "тест 0", "test off", "test 0"):
+        set_test_mode(False)
+        safe_send_message(
+            chat_id,
+            "✅ <b>Тест-режим ВЫКЛЮЧЕН.</b>\nБот снова доступен всем пользователям.",
+            parse_mode="HTML",
+        )
+        return True
+
     if low in ("спонсоры", "оп", "sponsors"):
         t, kb = build_sponsors_admin_screen()
         safe_send_message(chat_id, t, parse_mode="HTML", reply_markup=kb)
@@ -8908,6 +9011,8 @@ def handle_dot_staff_command(message):
 def cmd_start(message):
     uid = message.from_user.id
     chat_id = message.chat.id
+    if is_blocked_by_test_mode(uid):
+        return
     clear_pending_modes(uid)
 
     referrer_id = None
@@ -8947,8 +9052,10 @@ def cmd_start(message):
 
 @bot.message_handler(commands=["buy", "shop", "pro_buy"])
 def cmd_buy(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     clear_pending_modes(uid)
@@ -8958,8 +9065,10 @@ def cmd_buy(message):
 
 @bot.message_handler(commands=["ref", "invite"])
 def cmd_ref(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     clear_pending_modes(uid)
@@ -8969,8 +9078,10 @@ def cmd_ref(message):
 
 @bot.message_handler(commands=["me", "profile"])
 def cmd_me(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     clear_pending_modes(uid)
@@ -8980,8 +9091,10 @@ def cmd_me(message):
 
 @bot.message_handler(commands=["scale"])
 def cmd_scale(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     t, kb = build_scale_screen(get_user_gender(uid))
@@ -8990,8 +9103,10 @@ def cmd_scale(message):
 
 @bot.message_handler(commands=["promo"])
 def cmd_promo(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     parts = (message.text or "").split(maxsplit=1)
@@ -9013,8 +9128,10 @@ def cmd_promo(message):
 
 @bot.message_handler(commands=["battle"])
 def cmd_battle(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if is_user_banned(uid):
         return
     clear_pending_modes(uid)
@@ -9026,9 +9143,11 @@ def cmd_battle(message):
 
 @bot.message_handler(commands=["admin", "panel", "stats", "pro", "plans", "mods", "sponsors", "promos", "backup", "restore"])
 def cmd_staff_slash(message):
-    touch_user(message.from_user)
     uid = message.from_user.id
     chat_id = message.chat.id
+    if is_blocked_by_test_mode(uid):
+        return
+    touch_user(message.from_user)
     if not is_staff(uid):
         return
     cmd = (message.text or "").split()[0].lstrip("/").split("@")[0].lower()
@@ -9064,6 +9183,13 @@ def cmd_staff_slash(message):
 @bot.pre_checkout_query_handler(func=lambda q: True)
 def handle_pre_checkout(query):
     try:
+        if is_blocked_by_test_mode(query.from_user.id):
+            bot.answer_pre_checkout_query(
+                query.id,
+                ok=False,
+                error_message="Идут технические работы. Попробуй чуть позже.",
+            )
+            return
         payload = query.invoice_payload or ""
         parts = payload.split(":")
         if len(parts) < 3 or parts[0] != "plan" or not get_plan_any(parts[1]):
@@ -9280,6 +9406,9 @@ def _run_broadcast_async(admin_id, chat_id, from_chat_id, msg_id):
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
     uid = call.from_user.id
+    if is_blocked_by_test_mode(uid):
+        safe_answer_cb(call.id)
+        return
     chat_id = call.message.chat.id
     src_msg = call.message
     data = call.data or ""
@@ -9781,6 +9910,17 @@ def handle_callbacks(call):
             safe_answer_cb(call.id, "Доступно только владельцу.", show_alert=True)
             return
 
+        if data == "staff:testmode":
+            new_state = set_test_mode(not is_test_mode_enabled())
+            safe_answer_cb(
+                call.id,
+                "🔴 Тест-режим ВКЛ (бот отвечает только владельцу)" if new_state else "✅ Тест-режим ВЫКЛ (бот открыт для всех)",
+                show_alert=True,
+            )
+            t, kb = build_staff_panel(uid)
+            send_or_edit_screen(chat_id, t, reply_markup=kb, source_message=src_msg)
+            return
+
         if data == "staff:plans":
             safe_answer_cb(call.id)
             t, kb = build_plans_admin_screen()
@@ -10005,6 +10145,8 @@ def handle_callbacks(call):
 def handle_media_messages(message):
     uid = message.from_user.id
     chat_id = message.chat.id
+    if is_blocked_by_test_mode(uid):
+        return
     touch_user(message.from_user)
 
     if is_user_banned(uid):
@@ -10150,6 +10292,8 @@ def handle_media_messages(message):
 def handle_text_messages(message):
     uid = message.from_user.id
     chat_id = message.chat.id
+    if is_blocked_by_test_mode(uid):
+        return
     touch_user(message.from_user)
 
     if is_user_banned(uid):
@@ -10253,6 +10397,9 @@ def _pro_reminder_loop():
     time.sleep(60)
     while True:
         try:
+            if is_test_mode_enabled():
+                time.sleep(PRO_REMINDER_INTERVAL)
+                continue
             expiring = fetch_expiring_pro_users(PRO_REMINDER_WINDOW)
             for uid, pro_tier, pro_until in expiring:
                 mark_pro_reminded(uid, pro_until)
@@ -10282,6 +10429,7 @@ def main():
     load_moderators_from_db()
     load_sponsors_from_db()
     load_op_reward_from_db()
+    load_test_mode_from_db()
     is_mediapipe_available()
 
     try:
@@ -10406,7 +10554,8 @@ def main():
         threading.Thread(target=_auto_backup_loop, name="auto-backup", daemon=True).start()
 
     uname = get_bot_username()
-    print(f"[BOOT] Adonis PSL Bot (@{uname}) успешно запущен! Тарифов: {len(PLANS)}, воркеров: {SCAN_WORKERS}.")
+    tm_tag = " [ТЕСТ-РЕЖИМ ВКЛ]" if is_test_mode_enabled() else ""
+    print(f"[BOOT] Adonis PSL Bot (@{uname}) успешно запущен! Тарифов: {len(PLANS)}, воркеров: {SCAN_WORKERS}.{tm_tag}")
 
     while True:
         try:
